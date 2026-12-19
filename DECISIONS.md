@@ -1116,6 +1116,10 @@ Not generalized to the other languages: Python/TS/proto resolution is already
 set-membership or a single suffix scan, and only Go's module-qualified paths
 require the tail search that made the scan quadratic.
 
+## D51 — Owner-approved issue/PR workflow for Phase B
+
+Decision: the selected GitHub issue and Phase B tracker (#18) define current work scope; AGENTS.md is the shared handoff between the implementation agent and independent reviewer. Preserve the existing charter and tests/evaluation/Verifier gates; replace autonomous merges with independent Codex review and explicit owner merge authorization. Keep standard-runner CI in place, paid benchmarks opt-in, historical results append-only, and Swift (#20) deferred until after the core foundation. Use `Refs #<issue>` and close only after verified merge. This is a workflow decision, not a claim of any code fix, benchmark improvement, successful verification, or release. Effective on merge of the documentation PR.
+
 ## D52 — MCP, Tree-sitter, and Transformers compatibility (issue #22)
 
 Keep `mcp>=1.2,<2` because the project uses v1 imports. The owner verified

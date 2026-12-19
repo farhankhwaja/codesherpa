@@ -1,6 +1,9 @@
 # Progress
 
 ## Current phase & worktree
+
+Phase B is the next planned work; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#8 first when selected). Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
+
 SHIPPED. All phases complete and merged to main: Phases 0–6 (final
 whole-repo verifier PASS, verification/phase-6-report.md) + PR #1
 (Go support D43, proto D44, name-repetition fixes D45, verifier PASS
@@ -66,6 +69,7 @@ The owner completed a fresh installation using the final dependency
 constraints. The full suite passed (382 passed in 76.15 seconds), and the
 explicit Golden Test passed. CI and PR approval remain pending.
 
+## Prior Phase A close-out notes (historical)
 Phase A close-out: PR to main with the §3.3 checklist (suite 323/323 from
 clean checkout, golden + GOLDEN_DEEP green, extended gate PASS 0.974/0.869,
 verifier PASS incl. 4.13 GB memory-attack), then Phase B.
