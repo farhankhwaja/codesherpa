@@ -1146,7 +1146,7 @@ existing test changed; no ranking change; no new dependency. Plan and both
 independent plan reviews (F01–F08, R01–R05) were approved by the owner
 before implementation; owner decisions O1–O9 are recorded at the end.
 
-### What was wrong (reproduced by failing-first tests against `2482ec7`)
+### What was wrong (in `2482ec7`; see "Failing-first evidence" below for what the tests do and do not reproduce)
 
 A sync published through ~8 separate commits. A failure between them left a
 known blob with no chunks that was then skipped forever, new chunks served
@@ -1247,9 +1247,24 @@ If the stored vectors come from a different **model** than the retriever's,
 the dense channel is skipped for that call and the response says
 `incompatible`; vectors of two models are never compared.
 
-**Usage rows are best-effort.** `gain.record_call` waits at most 150 ms for
-the write lock and otherwise drops the row, so a publication cannot add
-seconds to a tool response. A drop logs one warning with the tool name and a
+**Usage rows are best-effort.** `gain.record_call` sets SQLite's busy
+timeout to 150 ms for its insert and drops the row if the write lock is
+still held, so a publication cannot add seconds to a tool response. The
+150 ms is the SQLite busy-handler budget for that one statement, **not** a
+bound on end-to-end latency: the lookups before the insert, Python and
+scheduler overhead and the timeout's own granularity come on top. Measured
+for a blocked call: 184–199 ms (independent Verifier), and max 177 ms in the
+publication-loop run (EVAL_LOG). The timing design is unchanged by the
+review; only this description is corrected.
+
+A usage row is also **not** a statement about one index generation.
+`record_call` runs after the tool's read snapshot has closed and looks up
+file sizes (`files_spanned_tokens`, the input to the "context avoided"
+estimate) against the file map current at that moment. If a publication
+lands in between, the row combines a response from generation N with file
+sizes from N+1. Index state is unaffected; the estimate was already labelled
+an estimate. Accepted as a property of best-effort telemetry, not
+redesigned. A drop logs one warning with the tool name and a
 count only, and the count is persisted with the next successful insert
 (`meta['usage_dropped']`). `sherpa gain` always states that recording is
 best-effort and that totals are a lower bound; a zero counter is never
@@ -1275,57 +1290,160 @@ window of the old publication sequence converges in one new-version sync
 ### Upgrade and rollback (mixed versions are unsupported)
 
 Old and new versions must never **write** the same index at the same time.
+"Writers" are: `sherpa init` / `sync` (including the git hooks), embedding
+passes, and eval/bench processes (`eval/run_eval.py`,
+`build_eval_retriever`). An **old-version embedding pass holds no lock of
+any kind** — neither version can see it through a lock — so both procedures
+start with a process check, not a lock check.
 
-*Quiesce first* — for that repository, no `sherpa init` / `sync`, no
-embedding pass, and no eval/bench process. Then:
-
-- **Upgrade:** install the new version. The first new-version process to
-  open the database adds the two staging tables. Restart running MCP servers
-  to get snapshot reads (an old server still reads correctly, statement by
-  statement, as before).
-- **Rollback:** install the old version. It reads the database unchanged:
-  the extra tables and `meta` keys are ignored and staged blobs are invisible
-  to it. It can reintroduce the old defects; the next new-version sync
-  detects the foreign write and repairs it.
-
-*Is a writer still running?* A lock **file** proves nothing — a killed
-writer leaves it behind. Use `sherpa status`, whose last line asks the
-kernel:
+*What `sherpa status` (new version) says about writers.* Its last line asks
+the kernel, because a lock **file** proves nothing:
 
     writers:    sync lock free · embed lock free
 
-- `held by pid N` — a live new-version writer; wait for it or stop it.
-- `held by pid N (a pre-upgrade sherpa)` — a live **old-version** sync (it wrote
-  a bare PID and holds no kernel lock); wait for it or stop it.
-- `free` — no live writer holds that lock. A lock file left on disk by a
-  crashed writer is reported `free` too (and `sherpa status` or the next
-  sync clears it). Do not delete lock files by hand while anything might be
-  running: removing a live holder's file lets a second writer in.
+- `free` — no live new-version writer. A lock file abandoned by a killed
+  new-version writer is reported `free` and removed by this command.
+- `held by pid N` — **confirmed**: that process holds the kernel lock. Wait
+  for it or stop it.
+- `possibly held by pre-upgrade sherpa pid N (unconfirmed: no kernel lock)`
+  — a lock file written by an old version, whose PID is alive. Either an
+  old-version sync is running, or the file is abandoned and the PID has been
+  reused by an unrelated process. Nothing on disk can tell which. sherpa
+  refuses the lock for as long as that PID lives and never takes it on age.
+  When no index exists yet the same line is still printed (with "no index
+  found"), as long as `.sherpa/` exists.
 
-An old-version *embedding* pass holds no lock of any kind and cannot be seen
-this way: check for running `sherpa` / eval processes before a rollback or
-upgrade. Best-effort guards, not guarantees: a new writer treats a live
-old-version lock holder as busy, and refreshes its lock file's mtime while
-working so the old 600 s age rule does not evict it.
+**Upgrade (old → new)**
+
+1. Stop triggering syncs for the repository (no git operations that run the
+   hooks; stop eval/bench runs).
+2. Process check — confirm nothing old is still writing, including an
+   embedding pass: `pgrep -fl sherpa` and `pgrep -fl run_eval` show no
+   process for this repository. Wait for or stop any that are.
+3. Install the new version.
+4. Run `sherpa status`.
+   - Both locks `free`: continue.
+   - `possibly held by pre-upgrade sherpa pid N`: step 2 already established
+     that no old-version sherpa is running, so the file is abandoned. Run
+     `sherpa sync --recover-legacy-lock` once (it replaces step 5).
+   - `no index found`: nothing to migrate; run `sherpa init`.
+5. Run `sherpa sync`. The first new-version process adds the two staging
+   tables; this sync repairs anything an interrupted old sync left behind.
+6. Restart running MCP servers to get snapshot reads (an old server keeps
+   reading correctly, statement by statement, as before).
+
+**Rollback (new → old)** — the order matters: the lock check must be done
+with the **new** version still installed.
+
+1. Stop triggering syncs for the repository, as above.
+2. Process check, as above (new-version embedding passes hold
+   `index.db.embed.lock`, old-version ones hold nothing).
+3. **Before uninstalling**, run `sherpa status` with the new version and
+   require `sync lock free · embed lock free`. This is also what removes a
+   lock file left by a killed new-version writer. The old version cannot
+   probe the kernel lock: it would treat such a file as a live lock, fail
+   each sync after its 30 s wait, and only break it once the file is 600 s
+   old.
+4. Confirm no lock file remains: neither `.sherpa/index.db.lock` nor
+   `.sherpa/index.db.embed.lock` exists.
+5. Install the old version.
+6. Run the old `sherpa sync` — or `sherpa init` if there was no index. The
+   old version reads the database unchanged: the staging tables and the new
+   `meta` keys are ignored and staged blobs are invisible to it.
+7. If step 3 was skipped and the old `sherpa sync` reports a lock timeout:
+   repeat the process check, then delete `.sherpa/index.db.lock` by hand
+   (the old version has no safer tool), or wait 600 s.
+
+After a rollback the old version can reintroduce the old defects. On
+re-upgrade (the upgrade procedure above) the first new-version sync detects
+the foreign write, repairs it and advances the generation.
+
+**Explicit recovery of an ambiguous old-version lock.**
+`sherpa sync --recover-legacy-lock` is the only way past a
+`possibly held by pre-upgrade sherpa` lock while its PID is alive. It is an
+operator assertion that no old-version writer is running, so it requires
+the process check first. It validates the lock path exactly as a normal
+acquisition does (no symlink, regular file, single link, still the occupant
+of the path), takes the kernel lock first and rewrites the file in place
+while holding it — so two recoveries cannot both succeed at once, and a
+lock a new-version process really holds is never broken. If the assertion
+is wrong and an old sync is in fact running, both write the index; the next
+new-version sync after it finishes repairs the result. A quiet (hook) sync
+that meets this state prints one line — PID only, no paths — instead of
+failing silently, because otherwise the index would go stale unnoticed.
+Automatic age-based takeover is deliberately not restored.
+
+Best-effort guards, not guarantees: a new writer refreshes its lock file's
+mtime while working so the old 600 s age rule does not evict it.
 
 ### Measured cost (EVAL_LOG 2026-12-20 has the full tables)
 
 Same machine, base `2482ec7` vs branch. Cold indexing: unchanged within
 noise (57.9k → 62.1k LOC/s at 2,000 modules). Retrieval gate and the paired
 expansion ON/OFF runs: identical on both revisions (hybrid 0.974 / 0.869).
-**No-op and one-file sync regressed** by +0.10 s at 17k symbols / 28k edges
-(+24 %; +24–42 % across repeats): the R01 check hashes the computed and the
-stored graph every sync. The first implementation encoded JSON per row
-(+0.19 s); batching the encoder brought the stored-digest half from 0.08 s
-to 0.05 s. What remains is the price of detecting a foreign graph rewrite
-without trusting row counts; skipping it when a cheaper witness proves the
-graph untouched is possible future work alongside #16 and is not done here.
+
+**No-op and one-file sync regressed.** At 2,000 modules (17k symbols / 28k
+edges):
+
+| Measurement | base | branch | delta |
+|---|---|---|---|
+| implementer, logged run | 0.441 s | 0.545 s | +0.10 s (+24 %) |
+| implementer, two earlier repeats | 0.411 s / 0.442 s | 0.584 s / 0.581 s | +42 % / +31 % |
+| **independent Verifier, 3 repeats (representative)** | 0.405 s | 0.540 s | **+0.135 s (about +33 %)** |
+
+The representative figure is the independent one, **about +33 %**; the
+implementer's logged base run (0.441 s) was a slow run and its +24 % sits at
+the favourable end. All original measurements are kept.
+
+Attribution is partial. The largest identified part is hashing the stored
+graph for the foreign-write check (0.049 s measured, `graph_verify_seconds`).
+The rest — roughly 0.05–0.09 s — was **not** separately measured and is not
+all hashing: it includes canonicalising and hashing the newly computed
+graph, plus per-sync work this change added (listing known blobs, probing
+for chunkless blobs, comparing the stored file map, reading the publication
+record). One optimisation was applied (the JSON encoder runs per batch, not
+per row; the first measurement was +0.19 s).
+
+**Owner decision (2026-12-20):** the regression is accepted for issue #8 in
+favour of correctness. Foreign-write detection is not to be weakened.
+Performance optimisation is deferred to a separate follow-up issue.
+**Large-repository scalability remains unverified**: the cost grows with
+graph size and nothing here was measured at grafana scale (where a no-op
+sync took 7.52 s before this change).
+
 The publish transaction — the only window in which a sync holds the write
 lock — took 0.18 s cold at 2,000 modules (max 0.58 s under a concurrent
-reader). Not measured at grafana scale.
+reader).
+
+### Failing-first evidence (corrected after independent review)
+
+The 99 tests of the first test commit, run against an export of `2482ec7`:
+
+| Outcome on base | Tests | What it shows |
+|---|---|---|
+| fail on a behavioural assertion that reproduces a listed defect | 20 | the defect exists on base (partial publication after a fault or SIGKILL, unpinned HEAD, lock taken from a live holder, unsafe release, killed holder still blocking, reader open blocked by a writer, readers mixing generations, `expand()` serving deactivated code, stale small-index weight) |
+| fail on an assertion about reporting or metadata that base does not have | 6 | new behaviour is absent (generation, publication record, holder and legacy wording in lock messages, status writers line, `stale` flag) — not a defect reproduction |
+| fail because a new API does not exist on base | 46 | nothing about base behaviour: all of `test_staging_isolation.py` (5) and `test_migration.py` (13 of 14), 13 of `test_transactions.py`, 10 of `test_lock.py`, 4 of `test_sync_atomicity.py`, 1 of `test_reader_snapshot.py` |
+| blocked (error before the test body ran) | 23 | nothing about base behaviour: `test_embed_concurrency.py` (17, import error at collection) and `test_usage_drops.py` (6, fixture error) |
+| pass (preserved invariants) | 4 | two lock mutual-exclusion tests, self-committing mutators, non-empty blob has a chunk |
+
+So staging isolation, migration/repair, embedding exclusion and usage drops
+are **not** shown red-for-the-right-reason by the base run; the earlier
+wording ("reproduced by failing-first tests") overstated it. Their evidence
+is elsewhere: the independent Verifier's mutation run (11 of 12 mutants
+killed, the survivor a redundant check) and its attacks with the real base
+code. The old lock's stale-break race (two contenders both winning) is not
+reproduced by any red test. The 18 legacy-lock tests added in remediation
+(`tests/test_lock_legacy.py`) fail to import on the pre-remediation head
+`d3297dd` (new API); the behaviour they fix was reproduced there by the
+Verifier (30 s timeout, "nothing to delete", silent hook failure).
 
 ### Limitations
 
+- A lock file from an old version whose PID is alive blocks every sync
+  until that process exits or an operator runs
+  `sherpa sync --recover-legacy-lock`. This is deliberate (no age-based
+  takeover); hooks report it in one line rather than failing silently.
 - POSIX only. Where `fcntl` is missing, `sherpa init` / `sync` fail with an
   "unsupported platform" error instead of running unlocked (O6).
 - Local filesystems only; `flock` and WAL are unreliable on network mounts.

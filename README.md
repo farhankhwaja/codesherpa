@@ -176,7 +176,10 @@ Recording is **best-effort**: a call made while the index is being written
 is answered immediately and its usage row is dropped rather than delaying
 the response. Drops are counted (a bare count — no query, path or code) and
 `sherpa gain` then says the totals are a lower bound. A zero count does not
-prove nothing was dropped, so treat every total as "at least".
+prove nothing was dropped, so treat every total as "at least". A usage row
+is written after the response, so its file-size figures (the input to
+"context avoided") can come from a newer index generation than the response
+they describe.
 `sherpa gain --html` writes a self-contained single-file report
 (no network requests) you can screenshot or share.
 
@@ -213,8 +216,15 @@ prove nothing was dropped, so treat every total as "at least".
   separate pass; until it finishes, results come from the lexical and symbol
   channels and the response says so.
 - **Upgrade and downgrade with writers stopped.** Old and new versions must
-  not write the same index at the same time (DECISIONS.md D53 has the
-  procedure and how to tell an abandoned lock file from a live writer).
+  not write the same index at the same time. DECISIONS.md D53 has both
+  procedures; when rolling back, run `sherpa status` *before* uninstalling.
+  A lock file left by an older sherpa whose PID is still alive is never
+  taken automatically: `sherpa status` shows it as "possibly held …
+  (unconfirmed)", and once you have confirmed no old sherpa is running,
+  `sherpa sync --recover-legacy-lock` takes it over.
+- **No-op syncs are slower than before the atomic-publication change**
+  (about +33 % at 17k symbols; accepted for correctness, see EVAL_LOG.md).
+  Sync cost on very large repositories has not been re-measured.
 
 ## vs. other tools
 

@@ -2,7 +2,7 @@
 
 ## Current phase & worktree
 
-Phase B in progress; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#22 resolved by merged PR #23). **Issue #8 is implemented on `fix/issue-8-atomic-publication` and awaits independent review and owner merge** — not merged, issue not closed. PR #21 previously failed CI due to an MCP SDK import error. Dependency compatibility was restored in PR #23, which passed CI. PR #21 requires verification on its rebased head. Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
+Phase B in progress; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#22 resolved by merged PR #23). **Issue #8 is implemented on the local branch `fix/issue-8-atomic-publication`: not pushed, no PR opened, not merged, issue not closed** (status detail under "In progress"). PR #21 (workflow docs): an earlier run failed CI on an MCP SDK import error; dependency compatibility was restored in PR #23; per GitHub (checked 2026-12-20) PR #21 is MERGED (2026-12-20T02:10Z) with its final CI `test` check SUCCESS, and it is the current `main` head `2482ec7`. Nothing about PR #21 remains open. Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
 
 SHIPPED. All phases complete and merged to main: Phases 0–6 (final
 whole-repo verifier PASS, verification/phase-6-report.md) + PR #1
@@ -17,11 +17,30 @@ blend weight + router ambiguity threshold on a public large repo
 publish; A/B raw-token target re-measure on a large repo.
 
 ## In progress
-- **#8 atomic publication + safe locking (D53)** — branch
-  `fix/issue-8-atomic-publication`, PR open with `Refs #8`. Next concrete
-  step: Codex reviews the latest PR head; fix findings in the same PR; owner
-  merges. Owner review item (O4): no-op sync is +24–42 % slower at 17k
-  symbols (R01 graph verification) — EVAL_LOG 2026-12-20.
+- **#8 atomic publication + safe locking (D53)** — local branch
+  `fix/issue-8-atomic-publication`. Actual status, 2026-12-20:
+  - **Branch / PR:** not pushed; **no PR exists**. (An earlier version of
+    this file said "PR open with `Refs #8`" — that was false.)
+  - **CI:** never run on this branch. All evidence is local macOS; there is
+    no Linux run.
+  - **Independent implementation review (Codex):** findings F01–F09
+    returned; owner authorised targeted remediation, done on this branch
+    (legacy-lock recovery, corrected rollback procedure and evidence
+    wording). Focused re-review of the remediation head is pending.
+  - **Verifier:** first run on `d3297dd` returned **BLOCKED (not PASS)** —
+    no claim falsified, but a clean install could not be verified and the
+    working venv had `transformers` 5.13.0, outside the pins. Gates were
+    then re-run in a fresh supported environment (EVAL_LOG remediation
+    entry). The Verifier re-run on the remediation head happens after that
+    head is committed, so its result is in the handoff
+    (`.agent-workspace/issue-8/implementation.md`), not in this file. No
+    Verifier report is committed under `verification/`.
+  - **Owner decision:** no-op sync regression (about +33 % at 17k symbols,
+    independent measurement) accepted for correctness; optimisation deferred
+    to a follow-up issue; large-repo scalability unverified.
+  - **Next concrete step:** focused independent review of the remediation
+    head; then, on owner instruction only, push and open the PR with
+    `Refs #8`; CI; owner merge.
 
 ## Done (one line each, with commit hash)
 - fix/config-mutation: SingleChannelRetriever no longer mutates the caller's
@@ -125,7 +144,12 @@ roadmap as a large-repo re-measurement. BLOCKED.md deleted per charter.
   run inside `published_view(store)` (`store/snapshot.py`).
 - New embedding writers must go through `warm.embed_index()` (it owns the
   embed lock). Upgrade/rollback need writers stopped; `sherpa status` shows
-  live lock holders (D53).
+  live lock holders (D53). A pre-#8 lock file with a live PID is never taken
+  automatically (no age rule) — only `sherpa sync --recover-legacy-lock`.
+- The dev venv must satisfy `pyproject.toml` (`transformers>=5.16,<5.17`):
+  a stale venv silently ran this branch's first evidence on 5.13.0. Rebuild
+  with `uv venv --python 3.12` + `uv pip install -e ".[dev]"` and check
+  `uv pip check` before quoting results.
 - Graph cache (D48): if you change what `extract._extract_file` collects, BUMP
   `GRAPH_FACTS_VERSION` — the Golden Test compares two runs of the same code
   and structurally CANNOT catch a stale payload written by an older sherpa.

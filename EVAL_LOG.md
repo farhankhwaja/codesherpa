@@ -518,3 +518,103 @@ mutators, and the non-empty-blob-has-a-chunk invariant).
 **Not measured:** a grafana-scale repository; network filesystems; Linux
 (this run is macOS; CI is the Linux evidence); usage-drop rate under real
 agent traffic; a paid A/B run (none was run or authorised).
+
+## 2026-12-20 — Issue #8 remediation — corrections and additions to the entry above
+
+Appended after independent review and the independent Verifier run on
+`d3297dd`. The entry above is left exactly as written; where the two differ,
+this one is the corrected reading.
+
+**Environment correction.** The entry above says "same venv". That venv had
+`transformers` 5.13.0, outside the declared `>=5.16,<5.17`: its numbers and
+test results come from an environment the project does not declare as
+supported. The gates were re-run in a fresh Python 3.12.13 environment built
+from the unchanged `pyproject.toml` (`uv venv --python 3.12` +
+`uv pip install -e ".[dev]"`; 73 packages; `uv pip check`: all compatible):
+transformers 5.16.1, mcp 1.30.0, tree-sitter 0.26.0,
+tree-sitter-language-pack 1.12.2, torch 2.16.0, sentence-transformers 6.3.0,
+sqlite-vec 0.1.9, pygit2 1.21.0, numpy 2.5.5, tokenizers 0.23.3,
+huggingface-hub 1.33.0, pytest 9.2.0, hypothesis 6.177.1. Results of that
+re-run are in the "supported environment" block at the end of this entry.
+The timing tables above were not re-measured in it.
+
+**No-op sync regression — representative figure.** The headline above,
+"+0.10 s (+24 %)" at 2,000 modules, is the favourable end of its own range
+(the logged base run, 0.441 s, was slow). Independent Verifier, three
+back-to-back repeats, median of 9 no-op syncs each:
+
+| 2,000 modules | base | branch | delta |
+|---|---|---|---|
+| no-op sync | 0.405 s | 0.540 s | +0.135 s (**about +33 %**) |
+| one-file sync | 0.422 s | 0.539 s | +28 % |
+| cold sync | 1.46–1.50 s | 1.43–1.46 s | unchanged |
+
+400 modules: 0.074 s → 0.100 s (+35 %), as logged above. **About +33 % is
+the representative number.** The implementer's figures above (+24 % logged;
++31 % and +42 % in two earlier repeats) stand as recorded.
+
+**Attribution correction.** The entry above gives the foreign-write check as
+the cause. Only part is measured as such: hashing the stored graph is
+0.049 s of the roughly 0.10–0.135 s. The remainder was not separately
+measured; it includes canonicalising and hashing the newly computed graph
+and other per-sync work added by the change (known-blob listing, chunkless
+probe, file-map comparison, publication-record read). The regression should
+not be read as "all hashing".
+
+**Owner decision (2026-12-20).** The no-op sync regression is accepted for
+issue #8 in favour of correctness; foreign-write detection is not weakened;
+optimisation is deferred to a separate follow-up issue. Large-repository
+scalability remains unverified — nothing was measured at grafana scale.
+
+**Usage latency — what "150 ms" means.** 150 ms is the SQLite busy timeout
+for the usage INSERT, not an end-to-end bound. End-to-end measurements, all
+preserved: max 177 ms and p95 152 ms across 300 writes during the
+publication loop (above); 184–199 ms for each of three calls blocked by a
+held write lock (independent Verifier). Rows blocked that long are dropped;
+no response waits for the store's normal 10 s timeout.
+
+**Usage rows can span generations.** A usage row is written after the
+tool's read snapshot closes, so its `files_spanned_tokens` (and the "context
+avoided" estimate built on it) may use a newer file map than the response.
+Telemetry is best-effort; index state is unaffected.
+
+**Failing-first evidence — corrected breakdown** of "72 failed, 23 errored,
+4 passed" on base `2482ec7` (the tally itself is exact):
+
+| Outcome on base | Tests |
+|---|---|
+| behavioural assertion reproducing a listed defect | 20 |
+| assertion about reporting/metadata base does not have (no defect reproduced) | 6 |
+| failed because a new API does not exist on base | 46 |
+| blocked before the test body ran (collection or fixture error) | 23 |
+| passed — preserved invariants | 4 |
+
+Not shown red-for-the-right-reason by the base run: staging isolation,
+migration/repair, embedding exclusion, usage drops. Independent evidence for
+those: Verifier mutation run (11 of 12 mutants killed; survivor a redundant
+check) and attacks using the real base code (0 failures). The 18
+remediation tests in `tests/test_lock_legacy.py` fail to import on the
+pre-remediation head (new API); the behaviour was reproduced on that head by
+the Verifier (finding 2).
+
+**Supported environment — gates on the remediation code** (fresh venv
+described above; macOS, Apple M4, Python 3.12.13, transformers 5.16.1):
+
+    python -m pytest -x -q -rs                     499 collected, all passed, no skips
+    python -m pytest tests/test_golden.py -q       passed
+    GOLDEN_DEEP=1 python -m pytest tests/test_golden.py -q    passed
+    python -m pytest tests/test_golden_embeddings.py -q       passed
+    python eval/run_eval.py --repo <fresh fixture copy> \
+        --retriever codesherpa.retrieve:build_eval_retriever --mode all
+
+    mode      recall@5     MRR   p50 ms   p95 ms  misses
+    hybrid       0.974   0.869    155.0    169.2  q28
+    bm25         0.744   0.611      0.2      0.2  q26,q27,q28,q29,q30,q31,q32,q33,q34,q38
+    vector       0.795   0.714     17.0     24.3  q01,q04,q15,q19,q22,q28,q32,q38
+    GATE: PASS
+
+499 = 481 + 18 new legacy-lock tests (`tests/test_lock_legacy.py`); no test
+removed or edited. Recall, MRR and miss lists equal the earlier runs, so the
+unsupported environment did not change the retrieval result. Latency is a
+local laptop measurement, not the D41 reference calibration. Still not run:
+CI / Linux, and the base-vs-branch timing tables in this environment.
