@@ -38,7 +38,7 @@ LOOP:
   4. If green → commit → next criterion.
   5. If red → diagnose → fix → back to 3.
   6. When ALL criteria for the phase are green → invoke the Verifier (§11).
-  7. Verifier PASS → open/handoff the PR for independent Codex review (§3.3). Verifier FAIL → treat findings as new red tests, back to 2. Stop at owner review.
+  7. Verifier PASS → open/handoff the PR for review by the designated independent non-implementing reviewer (§3.3; Codex by default). Verifier FAIL → treat findings as new red tests, back to 2. Stop at owner review.
 ```
 
 ### 3.2 The Confusion Protocol
@@ -61,7 +61,7 @@ All work, including documentation, uses a branch + PR; the existing branch prote
 - [ ] Verifier agent returned PASS (§11) and its report is committed to `verification/phase-N-report.md`
 - [ ] No files under `codesherpa/contracts/` were modified
 - [ ] `PROGRESS.md` and `DECISIONS.md` are updated
-- [ ] Independent Codex review on the latest PR head reports PASS with evidence; all required findings resolved
+- [ ] Independent review by the designated non-implementing reviewer (Codex by default) on the latest PR head reports PASS with evidence; all required findings resolved
 - [ ] Existing CI checks are green, contribution/sign-off requirements met, and Farhan approves the merge
 
 If any required box is unchecked, do NOT merge. Write `BLOCKED.md` with a precise description and stop that line of work. Only Farhan (or an explicitly authorized reviewer who did not implement the change) may merge; no autonomous merge by the implementing agent. Close linked issues only after the verified merge, with the owner-authorized handoff recorded. Merge order when multiple worktrees are ready: `core-index` → `graph-mcp` → `retrieval` (schema owner merges first); rebase later branches onto main before merging.
