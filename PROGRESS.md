@@ -53,6 +53,19 @@ publish; A/B raw-token target re-measure on a large repo.
   recorded verbatim, B3 updated
 
 ## In progress
+Issue #22 (D52) — constrained MCP to v1 and pinned the parser and grammars.
+The owner reports that all 23 affected MCP tests passed and `pip check`
+found no broken requirements with the restored versions.
+
+The memory test failed because the default Nomic embedding model requires
+`get_extended_attention_mask`, which is absent in Transformers 5.27.1.
+Added `transformers>=5.16,<5.17` after the owner verified that the memory
+test and full suite passed with 5.16.1.
+
+The owner completed a fresh installation using the final dependency
+constraints. The full suite passed (382 passed in 76.15 seconds), and the
+explicit Golden Test passed. CI and PR approval remain pending.
+
 Phase A close-out: PR to main with the §3.3 checklist (suite 323/323 from
 clean checkout, golden + GOLDEN_DEEP green, extended gate PASS 0.974/0.869,
 verifier PASS incl. 4.13 GB memory-attack), then Phase B.
