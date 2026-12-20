@@ -4,7 +4,7 @@
 
 CodeSherpa is a local-first Git-native structural retrieval/indexing and MCP system (Python package `codesherpa`, CLI `sherpa`). Read [CLAUDE.md](CLAUDE.md) in full for the engineering charter; [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules; [PROGRESS.md](PROGRESS.md), relevant [DECISIONS.md](DECISIONS.md) entries, and [EVAL_LOG.md](EVAL_LOG.md) for actual state and evidence. Do not reinterpret historical benchmarks.
 
-Active work: [Phase B tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18). Address the P0 CI blocker #22 first when selected by Farhan, then follow the tracker dependencies starting with #8. Swift (#20) is post-Phase B, and no feature expansion or release publication is authorized by this file.
+Active work: [Phase B tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18). The P0 CI blocker #22 was resolved by PR #23. Follow the latest tracker dependencies and begin only the issue explicitly selected by Farhan. Swift (#20) is post-Phase B, and no feature expansion or release publication is authorized by this file.
 
 ## Work intake and handoff
 
