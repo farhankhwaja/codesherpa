@@ -1138,3 +1138,224 @@ the previously failing memory test and the full suite passed. The range
 allows patch updates within the verified minor series.
 
 Broader dependency management remains in issue #9.
+
+## D53 — Atomic index publication, snapshot reads and a safe sync lock (issue #8)
+
+Scope: issue #8 only. No file under `codesherpa/contracts/` changed; no
+existing test changed; no ranking change; no new dependency. Plan and both
+independent plan reviews (F01–F08, R01–R05) were approved by the owner
+before implementation; owner decisions O1–O9 are recorded at the end.
+
+### What was wrong (reproduced by failing-first tests against `2482ec7`)
+
+A sync published through ~8 separate commits. A failure between them left a
+known blob with no chunks that was then skipped forever, new chunks served
+with the old graph, or an empty graph. Readers took one snapshot per SQL
+statement, so one tool call could mix two publications. The lock was broken
+on file age alone (600 s) even when its owner was alive, the break was
+stat-then-unlink (two contenders could both win), and `release()` unlinked
+whatever was at the path. HEAD was read before the lock and the tree after
+it, so `last_sync_head` could name a commit other than the indexed tree.
+
+### Decision
+
+**Stage, then publish once.** All of a sync runs under the sync lock against
+one commit resolved once (`resolve_head`):
+
+1. *Reconcile* staging rows left by an interrupted sync.
+2. *Stage*: parse and chunk outside any transaction; write each new blob to
+   `staged_blobs` / `staged_chunks` in one short transaction. These two
+   tables are additive (`CREATE TABLE IF NOT EXISTS`), no reader query, FTS
+   table or contract method references them, and `SCHEMA_VERSION` stays
+   `"1"`. A staged blob is therefore invisible to results **and to BM25
+   statistics** (the first review's F01: staging into `chunks_fts` as
+   "inactive" would have changed published ranking).
+3. *Compute* the cross-file graph and its digest in memory.
+4. *Publish* in ONE `BEGIN IMMEDIATE` transaction: move staged rows into
+   `blobs` / `chunks` / `chunks_fts`, apply the activation delta, replace
+   the `HEAD` file map, replace `symbols` / `edges`, write `last_sync`,
+   `last_sync_head`, and the generation. `COMMIT` is the publication point.
+
+Staging reuse is restricted to an identical path and language, because chunk
+rows carry `file_path` and a path-bearing breadcrumb (an existing property,
+owned by #11) — #8 adds no new instance of it.
+
+**Generation identity.** `meta['index_generation']` increases only when the
+published view changed, so a no-op sync is still exactly idempotent.
+`meta['publication_record']` (JSON: protocol, generation, head, graph_tag,
+graph_digest; no timestamp) is written in the publish transaction and is the
+only input to that decision. Each sync hashes the **stored** `symbols` /
+`edges` with the same canonical sha256 used for the computed graph; a
+mismatch with the record means something other than this protocol wrote the
+graph (a pre-#8 binary), and forces a bump. Row counts are not used: a
+foreign rewrite with identical counts is detected (R01).
+`graph_facts_tag` is cache compatibility only and takes no part in the
+decision; the published extractor identity is `record.graph_tag`.
+
+**Readers see one published generation.** The *published view* is: rows
+reachable through `blobs.active = 1`, the `HEAD` file map, `symbols`,
+`edges`, sync metadata and the generation, as of one WAL snapshot.
+`SQLiteIndexStore.read_snapshot()` (nested-safe, pinned by an immediate
+read, always rolled back) is applied through `store/snapshot.py::
+published_view` inside every public `HybridRetriever` and `SymbolGraph`
+method, around each MCP tool body and in `sherpa status`. `expand()` returns
+a chunk only while its blob is active; MCP reports `stale expand_id`
+(re-run the search) separately from `unknown expand_id`, and returns no code
+for either. The small-index blend weight is recomputed when the generation
+changes. `sherpa status` / `index_status` separate published counts from
+cache (total and staged) and report `STALE` with both commits when HEAD is
+ahead of the index.
+
+**Transactions.** The connection runs with `isolation_level=None`; every
+`BEGIN` / `COMMIT` / `ROLLBACK` is explicit. `store.transaction()` is
+`BEGIN IMMEDIATE` at the outermost level and a `SAVEPOINT` when nested, so
+an inner failure caught by its caller cannot commit partial inner work; a
+failed `COMMIT` rolls back and leaves the store usable; a write inside a
+read snapshot is refused up front. Opening an existing database performs no
+write, so a reader can connect while a publication is in flight. One
+connection belongs to one thread and one operation at a time (the MCP SDK v1
+calls synchronous tools inline on the event loop — verified in the installed
+package; a test issues overlapping calls to pin it).
+
+**Lock.** `fcntl.flock` on the lock file; the kernel releases it when the
+holder dies, so there is no age rule and no stale-break race. The file is
+opened with `O_NOFOLLOW`, must be a regular file with a single link and must
+still be the occupant of the path (`lstat` identity); nothing is written or
+truncated before those checks and the `flock` succeed. A symlink, hard link,
+directory or FIFO at the lock path raises `LockPathError` and the other file
+is left byte-identical (R02). Release is descriptor-owned and idempotent and
+unlinks the path only if it is still the inode that was locked.
+Rejected: a PID/heartbeat lockfile — liveness by heuristic, more code for a
+weaker guarantee.
+
+**Embedding writer.** Exclusion lives in `embed_index()` — the one boundary
+every embedding writer crosses (CLI and eval factory) — on
+`<db>.embed.lock`. Exactly one acquisition per pass; after releasing, the
+holder re-counts missing vectors and re-acquires if any appeared, which
+closes the lost-wakeup window where a hook publishes, finds the lock busy
+and skips (R03). Foreground callers wait; hook syncs skip. The sync lock is
+never held while embedding; inference runs outside any transaction and each
+batch commits on its own. Completion is defined, with no time bound, as the
+next successful *eligible* pass:
+
+| State | Cleared by | Meanwhile |
+|---|---|---|
+| missing vectors | any pass with the model available locally (a foreground pass may download it) | lexical + symbol results, reported as `warming` |
+| invalidation pending (stored tag ≠ current) | a foreground `sherpa sync` / `init` only (hooks keep deferring — D30/D45 unchanged) | old vectors stay usable, reported as `stale` |
+
+If the stored vectors come from a different **model** than the retriever's,
+the dense channel is skipped for that call and the response says
+`incompatible`; vectors of two models are never compared.
+
+**Usage rows are best-effort.** `gain.record_call` waits at most 150 ms for
+the write lock and otherwise drops the row, so a publication cannot add
+seconds to a tool response. A drop logs one warning with the tool name and a
+count only, and the count is persisted with the next successful insert
+(`meta['usage_dropped']`). `sherpa gain` always states that recording is
+best-effort and that totals are a lower bound; a zero counter is never
+presented as proof of complete telemetry (drops in a process that exits
+first are not persisted). Any write-up citing usage data must say so.
+
+### Crash recovery and legacy repair
+
+| Interrupted | Left behind | Next sync |
+|---|---|---|
+| while staging | complete staged blobs; published view and ranking untouched | reuses them, continues |
+| while publishing | nothing (rolled back) | recomputes and publishes |
+| while embedding | completed batches | embeds the rest |
+| lock holder killed | lock file with no kernel lock | acquires immediately |
+
+A pre-#8 index may hold a non-empty blob with no chunks. It is detected on
+every sync (an indexed probe over the desired blobs — no once-only marker
+that a downgrade could make stale), re-chunked into staging and published
+atomically with a generation bump; nothing is deleted first. Every crash
+window of the old publication sequence converges in one new-version sync
+(`tests/test_migration.py`).
+
+### Upgrade and rollback (mixed versions are unsupported)
+
+Old and new versions must never **write** the same index at the same time.
+
+*Quiesce first* — for that repository, no `sherpa init` / `sync`, no
+embedding pass, and no eval/bench process. Then:
+
+- **Upgrade:** install the new version. The first new-version process to
+  open the database adds the two staging tables. Restart running MCP servers
+  to get snapshot reads (an old server still reads correctly, statement by
+  statement, as before).
+- **Rollback:** install the old version. It reads the database unchanged:
+  the extra tables and `meta` keys are ignored and staged blobs are invisible
+  to it. It can reintroduce the old defects; the next new-version sync
+  detects the foreign write and repairs it.
+
+*Is a writer still running?* A lock **file** proves nothing — a killed
+writer leaves it behind. Use `sherpa status`, whose last line asks the
+kernel:
+
+    writers:    sync lock free · embed lock free
+
+- `held by pid N` — a live new-version writer; wait for it or stop it.
+- `held by pid N (a pre-upgrade sherpa)` — a live **old-version** sync (it wrote
+  a bare PID and holds no kernel lock); wait for it or stop it.
+- `free` — no live writer holds that lock. A lock file left on disk by a
+  crashed writer is reported `free` too (and `sherpa status` or the next
+  sync clears it). Do not delete lock files by hand while anything might be
+  running: removing a live holder's file lets a second writer in.
+
+An old-version *embedding* pass holds no lock of any kind and cannot be seen
+this way: check for running `sherpa` / eval processes before a rollback or
+upgrade. Best-effort guards, not guarantees: a new writer treats a live
+old-version lock holder as busy, and refreshes its lock file's mtime while
+working so the old 600 s age rule does not evict it.
+
+### Measured cost (EVAL_LOG 2026-12-20 has the full tables)
+
+Same machine, base `2482ec7` vs branch. Cold indexing: unchanged within
+noise (57.9k → 62.1k LOC/s at 2,000 modules). Retrieval gate and the paired
+expansion ON/OFF runs: identical on both revisions (hybrid 0.974 / 0.869).
+**No-op and one-file sync regressed** by +0.10 s at 17k symbols / 28k edges
+(+24 %; +24–42 % across repeats): the R01 check hashes the computed and the
+stored graph every sync. The first implementation encoded JSON per row
+(+0.19 s); batching the encoder brought the stored-digest half from 0.08 s
+to 0.05 s. What remains is the price of detecting a foreign graph rewrite
+without trusting row counts; skipping it when a cheaper witness proves the
+graph untouched is possible future work alongside #16 and is not done here.
+The publish transaction — the only window in which a sync holds the write
+lock — took 0.18 s cold at 2,000 modules (max 0.58 s under a concurrent
+reader). Not measured at grafana scale.
+
+### Limitations
+
+- POSIX only. Where `fcntl` is missing, `sherpa init` / `sync` fail with an
+  "unsupported platform" error instead of running unlocked (O6).
+- Local filesystems only; `flock` and WAL are unreliable on network mounts.
+- A sync indexes the commit it resolved at start. If HEAD moves meanwhile
+  the index is one sync behind, and says so (O8).
+- Previously published, now-inactive blobs still contribute to BM25
+  statistics (pre-existing; ranking work is #12). #8 does not make this
+  worse — nothing unpublished ever enters the corpus — and does not fix it,
+  so incremental and rebuilt indexes can still score differently.
+- A cold publication moves the whole corpus in one write transaction (see
+  measurements); other writers wait for it.
+- `.sherpaignore` is read from the working tree, not the pinned commit
+  (#13/#19).
+
+### Coordination
+
+- **#11** (path/language identity): `staged_blobs.path` / `staged_chunks`
+  mirror the path-bearing shape of `chunks`; staging reuse requires an
+  identical path and language. If #11 changes chunk identity, the staging
+  tables and `publish_staged` change with it.
+- **#13** (ignore/working-tree): sync now walks one pinned tree
+  (`resolve_head` / `tree_blobs`); any working-tree source must feed the
+  same single publish transaction.
+
+### Owner decisions (2026-12; option (a) for each)
+
+O1 additive staging tables · O2 ranking change deferred to #12 · O3
+active-only `expand()` with a distinct stale response · O4 measure first,
+owner reviews regressions · O5 hooks skip, completion by the next eligible
+pass, never mix embedding identities · O6 POSIX only · O7 mixed versions
+unsupported, quiescent upgrade/rollback · O8 pin the resolved commit and
+report freshness · O9 drop usage rows when busy, with a privacy-preserving
+diagnostic.

@@ -2,7 +2,7 @@
 
 ## Current phase & worktree
 
-Phase B is the next planned work; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#22 resolved by merged PR #23; #8 next when selected). PR #21 previously failed CI due to an MCP SDK import error. Dependency compatibility was restored in PR #23, which passed CI. PR #21 requires verification on its rebased head. Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
+Phase B in progress; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#22 resolved by merged PR #23). **Issue #8 is implemented on `fix/issue-8-atomic-publication` and awaits independent review and owner merge** — not merged, issue not closed. PR #21 previously failed CI due to an MCP SDK import error. Dependency compatibility was restored in PR #23, which passed CI. PR #21 requires verification on its rebased head. Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
 
 SHIPPED. All phases complete and merged to main: Phases 0–6 (final
 whole-repo verifier PASS, verification/phase-6-report.md) + PR #1
@@ -15,6 +15,13 @@ Open (roadmap, not blocking): TODO(upgrade) — revalidate the large-regime
 blend weight + router ambiguity threshold on a public large repo
 (grafana/grafana protocol in D45: tuning + held-out gold split); PyPI
 publish; A/B raw-token target re-measure on a large repo.
+
+## In progress
+- **#8 atomic publication + safe locking (D53)** — branch
+  `fix/issue-8-atomic-publication`, PR open with `Refs #8`. Next concrete
+  step: Codex reviews the latest PR head; fix findings in the same PR; owner
+  merges. Owner review item (O4): no-op sync is +24–42 % slower at 17k
+  symbols (R01 graph verification) — EVAL_LOG 2026-12-20.
 
 ## Done (one line each, with commit hash)
 - fix/config-mutation: SingleChannelRetriever no longer mutates the caller's
@@ -109,6 +116,16 @@ roadmap as a large-repo re-measurement. BLOCKED.md deleted per charter.
   the session scratchpad (never commit sizly content); fixture streams
   committed under verification/ab/fixture*/.
 - GPG signing requires unsandboxed git commits.
+- Publication protocol (D53, #8): a sync stages new blobs in `staged_blobs`
+  / `staged_chunks` (invisible to readers and BM25) and publishes everything
+  in ONE `store.transaction()`. Never write `blobs` / `chunks` /
+  `chunks_fts` / `files` / `symbols` / `edges` outside that transaction, and
+  never use `with conn:` — the connection is `isolation_level=None`; use
+  `store.transaction()` (nested = savepoint). New reader entry points must
+  run inside `published_view(store)` (`store/snapshot.py`).
+- New embedding writers must go through `warm.embed_index()` (it owns the
+  embed lock). Upgrade/rollback need writers stopped; `sherpa status` shows
+  live lock holders (D53).
 - Graph cache (D48): if you change what `extract._extract_file` collects, BUMP
   `GRAPH_FACTS_VERSION` — the Golden Test compares two runs of the same code
   and structurally CANNOT catch a stale payload written by an older sherpa.
