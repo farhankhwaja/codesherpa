@@ -1115,3 +1115,22 @@ on the 2,000-file subset (6.6x).
 Not generalized to the other languages: Python/TS/proto resolution is already
 set-membership or a single suffix scan, and only Go's module-qualified paths
 require the tail search that made the scan quadratic.
+
+## D52 — MCP, Tree-sitter, and Transformers compatibility (issue #22)
+
+Keep `mcp>=1.2,<2` because the project uses v1 imports. The owner verified
+that MCP 2.4.0 breaks those imports and 1.30.0 restores them.
+
+Pin `tree-sitter==0.26.0` and `tree-sitter-language-pack==1.12.2` together.
+The owner verified that JavaScript query compilation failed with 0.27.0
+and 2.2.0 respectively, while all five language queries compiled with the
+pinned pair. These exact pins provide a conservative, tested baseline.
+
+Constrain `transformers>=5.16,<5.17` explicitly at runtime. The default
+Nomic embedding model requires `get_extended_attention_mask`, which is
+absent in Transformers 5.27.1. The exact release that removed it is unverified.
+The owner reports that installing 5.16.1 restored compatibility and both
+the previously failing memory test and the full suite passed. The range
+allows patch updates within the verified minor series.
+
+Broader dependency management remains in issue #9.
