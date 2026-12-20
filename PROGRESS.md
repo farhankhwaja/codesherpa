@@ -23,24 +23,23 @@ publish; A/B raw-token target re-measure on a large repo.
     this file said "PR open with `Refs #8`" — that was false.)
   - **CI:** never run on this branch. All evidence is local macOS; there is
     no Linux run.
-  - **Independent implementation review (Codex):** findings F01–F09
-    returned; owner authorised targeted remediation, done on this branch
-    (legacy-lock recovery, corrected rollback procedure and evidence
-    wording). Focused re-review of the remediation head is pending.
+  - **Independent review (Codex):** first review returned findings
+    F01–F09; owner authorised targeted remediation, done on this branch.
+    Focused re-review of remediation head `a68ef15`: **APPROVED FOR PR**.
   - **Verifier:** first run on `d3297dd` returned **BLOCKED (not PASS)** —
-    no claim falsified, but a clean install could not be verified and the
-    working venv had `transformers` 5.13.0, outside the pins. Gates were
-    then re-run in a fresh supported environment (EVAL_LOG remediation
-    entry). The Verifier re-run on the remediation head happens after that
-    head is committed, so its result is in the handoff
-    (`.agent-workspace/issue-8/implementation.md`), not in this file. No
-    Verifier report is committed under `verification/`.
+    no claim falsified, but the working venv had `transformers` 5.13.0,
+    outside the pins. Re-run on `a68ef15` in a fresh supported environment:
+    **PASS**, local macOS only
+    (`verification/issue-8-remediation-report.md`), with four Low
+    nonblocking findings — three open for follow-up, one a documentation
+    gap now closed (D53 "Open follow-ups").
+  - **Still pending:** Linux CI (no run exists), owner merge approval.
   - **Owner decision:** no-op sync regression (about +33 % at 17k symbols,
     independent measurement) accepted for correctness; optimisation deferred
     to a follow-up issue; large-repo scalability unverified.
-  - **Next concrete step:** focused independent review of the remediation
-    head; then, on owner instruction only, push and open the PR with
-    `Refs #8`; CI; owner merge.
+  - **Next concrete step:** on owner instruction only, commit the
+    post-review documentation, push and open the PR with `Refs #8`; then
+    CI on Linux; owner merge.
 
 ## Done (one line each, with commit hash)
 - fix/config-mutation: SingleChannelRetriever no longer mutates the caller's

@@ -1326,7 +1326,18 @@ the kernel, because a lock **file** proves nothing:
    - `possibly held by pre-upgrade sherpa pid N`: step 2 already established
      that no old-version sherpa is running, so the file is abandoned. Run
      `sherpa sync --recover-legacy-lock` once (it replaces step 5).
-   - `no index found`: nothing to migrate; run `sherpa init`.
+   - `no index found` and both locks `free` (or no writers line, because
+     `.sherpa/` does not exist): nothing to migrate; run `sherpa init`,
+     which builds the index, installs the four hooks and updates
+     `.gitignore`. Skip step 5.
+   - `no index found` **and** `possibly held by pre-upgrade sherpa pid N`:
+     `sherpa init` cannot get past the lock (it waits 30 s and fails with
+     the legacy-lock message; it has no recovery flag). Run
+     `sherpa sync --recover-legacy-lock` once — it takes the lock over and
+     builds the index, but a sync never installs hooks or touches
+     `.gitignore` — **then run `sherpa init`** to install the hooks and
+     update `.gitignore`. `sherpa init` is safe to run on the index the
+     recovery just built. Skip step 5.
 5. Run `sherpa sync`. The first new-version process adds the two staging
    tables; this sync repairs anything an interrupted old sync left behind.
 6. Restart running MCP servers to get snapshot reads (an old server keeps
@@ -1437,6 +1448,39 @@ reproduced by any red test. The 18 legacy-lock tests added in remediation
 (`tests/test_lock_legacy.py`) fail to import on the pre-remediation head
 `d3297dd` (new API); the behaviour they fix was reproduced there by the
 Verifier (30 s timeout, "nothing to delete", silent hook failure).
+
+### Open follow-ups from the remediation Verifier (nonblocking)
+
+The Verifier run on `a68ef15` returned PASS
+(`verification/issue-8-remediation-report.md`) with four Low findings.
+None affects exclusion, atomic publication or path safety. Findings 1–3 are
+not fixed in #8 and are recorded here for a follow-up; finding 4 is the
+documentation gap closed in upgrade step 4 above.
+
+1. **Concurrent probers can misreport an ambiguous old-version lock as a
+   confirmed holder.** In `gitlayer/lock.py` `_attempt`, every probe takes
+   the real `flock` before reading the content, so a second prober that
+   collides with the first sees `EWOULDBLOCK` and concludes a kernel holder
+   exists; a quiet sync that then times out is silent. Measured in a
+   phase-locked harness: 17–18 of 600 timeouts with 2 processes, 21–26 %
+   with 16; `lock_state` returned `held` for about 58 % of probes with 6
+   concurrent probers; 0 of 12 with six real pairs of
+   `sherpa sync --quiet`. Suggested remedy: classify by content on
+   `EWOULDBLOCK`, or probe without the exclusive lock.
+2. **A lock file whose digits are not a valid PID crashes `sync`, `init`,
+   `status` and `--recover-legacy-lock`** (`OverflowError` for
+   `2147483648`, `ValueError` for `²`). Fails closed and leaves the file
+   untouched, but only deleting the file by hand clears it. No sherpa
+   version writes such content. Suggested remedy: treat an unparseable or
+   out-of-range PID as "no such process".
+3. **A bare-PID file at `index.db.embed.lock` hangs a foreground sync
+   forever** (`retrieve/warm.py`, `FileLock(..., timeout=None)`, no
+   `recover_legacy`), and `--recover-legacy-lock` does not reach it. No old
+   version ever created that file; hook syncs skip instead of waiting.
+   Until fixed: after the process check, delete that file by hand.
+4. **Upgrade step 4 did not cover "no index" together with a "possibly
+   held" lock**, nor say that `sherpa init` is needed after the recovery.
+   Documented above; no code change.
 
 ### Limitations
 

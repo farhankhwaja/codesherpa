@@ -221,7 +221,9 @@ they describe.
   A lock file left by an older sherpa whose PID is still alive is never
   taken automatically: `sherpa status` shows it as "possibly held …
   (unconfirmed)", and once you have confirmed no old sherpa is running,
-  `sherpa sync --recover-legacy-lock` takes it over.
+  `sherpa sync --recover-legacy-lock` takes it over. If the repository had
+  no index yet, run `sherpa init` afterwards: the recovery sync builds the
+  index but does not install the git hooks or update `.gitignore`.
 - **No-op syncs are slower than before the atomic-publication change**
   (about +33 % at 17k symbols; accepted for correctness, see EVAL_LOG.md).
   Sync cost on very large repositories has not been re-measured.
