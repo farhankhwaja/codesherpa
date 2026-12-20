@@ -1,6 +1,9 @@
 # Progress
 
 ## Current phase & worktree
+
+Phase B is the next planned work; the live queue is [tracker #18](https://github.com/farhankhwaja/codesherpa/issues/18) (#22 resolved by merged PR #23; #8 next when selected). PR #21 previously failed CI due to an MCP SDK import error. Dependency compatibility was restored in PR #23, which passed CI. PR #21 requires verification on its rebased head. Follow AGENTS.md and owner-approved PR handoff (D51). No Phase B implementation or verification is claimed by this documentation update. Earlier shipped milestones and measured risks follow as historical context.
+
 SHIPPED. All phases complete and merged to main: Phases 0–6 (final
 whole-repo verifier PASS, verification/phase-6-report.md) + PR #1
 (Go support D43, proto D44, name-repetition fixes D45, verifier PASS
@@ -52,7 +55,7 @@ publish; A/B raw-token target re-measure on a large repo.
   reads −55/−61 %, solve B 20/21 ≥ A 19/21; raw ≥50 % target STILL missed —
   recorded verbatim, B3 updated
 
-## In progress
+## Resolved engineering issues
 Issue #22 (D52) — constrained MCP to v1 and pinned the parser and grammars.
 The owner reports that all 23 affected MCP tests passed and `pip check`
 found no broken requirements with the restored versions.
@@ -64,8 +67,9 @@ test and full suite passed with 5.16.1.
 
 The owner completed a fresh installation using the final dependency
 constraints. The full suite passed (382 passed in 76.15 seconds), and the
-explicit Golden Test passed. CI and PR approval remain pending.
+explicit Golden Test passed. PR #23 passed CI and was merged.
 
+## Prior Phase A close-out notes (historical)
 Phase A close-out: PR to main with the §3.3 checklist (suite 323/323 from
 clean checkout, golden + GOLDEN_DEEP green, extended gate PASS 0.974/0.869,
 verifier PASS incl. 4.13 GB memory-attack), then Phase B.

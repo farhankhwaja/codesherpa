@@ -2,6 +2,10 @@
 
 > **Read this entire file before doing anything. Every session, every subagent, every time.**
 
+@AGENTS.md
+
+The imported AGENTS.md is the shared issue/PR workflow. For Phase B and later owner-authorized work, its human merge and independent review rules apply throughout this charter. Historical architecture, frozen contracts, phase/evaluation gates, and the Verifier requirements are unchanged.
+
 ## 1. Mission
 
 Build **sherpa** (package/imports: `codesherpa`; CLI/MCP: `sherpa`): an open-source, local-first, git-native codebase index that any LLM agent can use via MCP to retrieve exactly the code context it needs — cutting token usage 60–90% on navigation-heavy tasks (debugging, triage, feature work) while improving answer quality.
@@ -22,19 +26,19 @@ Reference points (study, then beat): Aider's repo-map, codebase-memory-mcp, Unbl
 
 ## 3. Autonomy, Loops, and When to Stop
 
-You operate autonomously, including merging to main, under this protocol:
+You may work autonomously within the single owner-selected GitHub issue and dedicated branch. You must stop at the review handoff; never push directly to or merge into main, self-approve, close the issue early, or begin its successor without owner selection. Follow AGENTS.md and the active tracker.
 
 ### 3.1 The Work Loop (applies to every task)
 
 ```
 LOOP:
-  1. Read the task's Success Criteria (§10).
+  1. Read the selected GitHub issue, acceptance criteria, dependencies and applicable Success Criteria (§10).
   2. Implement the smallest slice that could satisfy one criterion.
   3. Run the relevant tests + linters.
   4. If green → commit → next criterion.
   5. If red → diagnose → fix → back to 3.
   6. When ALL criteria for the phase are green → invoke the Verifier (§11).
-  7. Verifier PASS → merge protocol (§3.3). Verifier FAIL → treat findings as new red tests, back to 2.
+  7. Verifier PASS → open/handoff the PR for review by the designated independent non-implementing reviewer (§3.3; Codex by default). Verifier FAIL → treat findings as new red tests, back to 2. Stop at owner review.
 ```
 
 ### 3.2 The Confusion Protocol
@@ -47,9 +51,9 @@ If the same error persists or you are uncertain how something works:
 
 Never hallucinate an API. If you have not verified a function signature against installed package source or official docs, verify it before using it.
 
-### 3.3 Autonomous Merge Protocol
+### 3.3 Owner-approved PR Merge Protocol
 
-You MAY merge a phase branch/worktree into `main` without human review **only if ALL of these are true**:
+All work, including documentation, uses a branch + PR; the existing branch protection and applicable gate checklist below remain mandatory. A phase/implementation PR is eligible for owner-approved merge **only if ALL applicable criteria are verified** (for a completed phase, every phase criterion remains mandatory):
 
 - [ ] Full test suite passes from a clean checkout: `pytest -x -q`
 - [ ] Golden Test passes: `pytest tests/test_golden.py -q`
@@ -57,8 +61,10 @@ You MAY merge a phase branch/worktree into `main` without human review **only if
 - [ ] Verifier agent returned PASS (§11) and its report is committed to `verification/phase-N-report.md`
 - [ ] No files under `codesherpa/contracts/` were modified
 - [ ] `PROGRESS.md` and `DECISIONS.md` are updated
+- [ ] Independent review by the designated non-implementing reviewer (Codex by default) on the latest PR head reports PASS with evidence; all required findings resolved
+- [ ] Existing CI checks are green, contribution/sign-off requirements met, and Farhan approves the merge
 
-If any box is unchecked, do NOT merge. Write `BLOCKED.md` with a precise description and stop that line of work. Merge order when multiple worktrees are ready: `core-index` → `graph-mcp` → `retrieval` (schema owner merges first); rebase later branches onto main before merging.
+If any required box is unchecked, do NOT merge. Write `BLOCKED.md` with a precise description and stop that line of work. Only Farhan (or an explicitly authorized reviewer who did not implement the change) may merge; no autonomous merge by the implementing agent. Close linked issues only after the verified merge, with the owner-authorized handoff recorded. Merge order when multiple worktrees are ready: `core-index` → `graph-mcp` → `retrieval` (schema owner merges first); rebase later branches onto main before merging.
 
 ## 4. What We Are Building (Architecture)
 
