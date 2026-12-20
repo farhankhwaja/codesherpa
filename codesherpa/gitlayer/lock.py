@@ -22,9 +22,23 @@ the lock on an inode that is no longer at the path. After locking, the holder
 therefore re-checks that the path still names its descriptor's inode and
 retries if not.
 
-Legacy holders. Versions before issue #8 used ``O_CREAT|O_EXCL`` and wrote a
-bare PID. A lock file with that content whose process is alive is treated as
-held; one whose process is gone is taken over. Mixed-version operation is
+Legacy holders. Versions before issue #8 used ``O_CREAT|O_EXCL``, wrote a
+bare PID and held NO kernel lock. Such a file is evidence, not proof:
+
+* its PID is gone -> the writer is dead; the file is taken over;
+* its PID is alive -> ownership is AMBIGUOUS. It may be a live old-version
+  sync, or an abandoned file whose PID the system has since reused for an
+  unrelated process. Nothing on disk can tell these apart, so acquisition is
+  refused (:class:`LegacyLockTimeout`) for as long as that PID lives. There
+  is deliberately no age rule — an old file with a live writer must never be
+  taken automatically.
+
+The way out of the ambiguous case is explicit: an operator who has confirmed
+that no pre-upgrade sherpa is writing this index passes ``recover_legacy=True``
+(``sherpa sync --recover-legacy-lock``). Recovery runs the same path
+validation, takes the kernel lock first and rewrites the file in place while
+holding it, so competing recoveries are serialized and a lock that a
+new-version process really holds is never broken. Mixed-version operation is
 unsupported (DECISIONS D53) — this is a guard, not a guarantee.
 
 POSIX only: on a platform without ``fcntl`` acquisition raises
@@ -47,10 +61,24 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 
 _POLL_INTERVAL = 0.05
 _FORMAT_TAG = "sherpa-lock-v2"
+RECOVER_FLAG = "--recover-legacy-lock"
 
 
 class LockTimeout(RuntimeError):
     """The lock is held by a live process and did not free up in time."""
+
+
+class LegacyLockTimeout(LockTimeout):
+    """A pre-upgrade lock file is in the way and its owner cannot be confirmed.
+
+    Distinct from a plain :class:`LockTimeout`, where the kernel confirms a
+    live holder: here no kernel lock is held at all. ``pid`` is the PID
+    recorded in the file — alive, but not necessarily a sherpa.
+    """
+
+    def __init__(self, message: str, pid: int) -> None:
+        super().__init__(message)
+        self.pid = pid
 
 
 class LockPathError(RuntimeError):
@@ -83,9 +111,20 @@ class FileLock:
     non-blocking attempt.
     """
 
-    def __init__(self, path: Path, timeout: Optional[float] = 30.0) -> None:
+    def __init__(
+        self,
+        path: Path,
+        timeout: Optional[float] = 30.0,
+        recover_legacy: bool = False,
+    ) -> None:
         self.path = Path(path)
         self.timeout = timeout
+        # Operator assertion: "no pre-upgrade sherpa is writing this index".
+        # Only affects a bare-PID lock file whose PID is alive (see module
+        # docstring); a kernel-held lock is never overridden.
+        self.recover_legacy = recover_legacy
+        self.recovered_legacy_pid: Optional[int] = None
+        self._legacy_pid: Optional[int] = None
         self._fd: Optional[int] = None
         self._identity: Optional[tuple[int, int]] = None
 
@@ -139,6 +178,7 @@ class FileLock:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    self._legacy_pid = None  # kernel-confirmed holder
                     return False, self._describe_holder(fd)
                 raise
             # We hold the flock on *this inode* — is it still the lock path?
@@ -155,8 +195,18 @@ class FileLock:
                     "is not a plain regular file; refusing to use it"
                 )
             legacy_pid = self._legacy_holder(fd)
+            self._legacy_pid = legacy_pid
             if legacy_pid is not None:
-                return False, f"pid {legacy_pid} (a pre-upgrade sherpa)"
+                if not self.recover_legacy:
+                    return False, (
+                        f"possibly held by pre-upgrade sherpa pid {legacy_pid} "
+                        "(unconfirmed: no kernel lock)"
+                    )
+                # Explicit recovery: we hold the kernel lock on the validated
+                # file, so a competing recovery is blocked right here and the
+                # in-place rewrite below is the takeover.
+                self.recovered_legacy_pid = legacy_pid
+                self._legacy_pid = None
             # Only now — regular, singly linked, current occupant of the path,
             # exclusively ours — is anything written.
             os.ftruncate(fd, 0)
@@ -182,10 +232,11 @@ class FileLock:
             return ""
 
     def _describe_holder(self, fd: int) -> Optional[str]:
+        """Who holds the KERNEL lock we just failed to take (confirmed live)."""
         parts = self._read(fd).split()
         if len(parts) >= 2 and parts[0] == _FORMAT_TAG:
-            return f"pid {parts[1]}"
-        return None
+            return f"held by pid {parts[1]}"
+        return "held"
 
     def _legacy_holder(self, fd: int) -> Optional[int]:
         """PID of a live pre-#8 holder (bare-PID lock file), else None."""
@@ -213,14 +264,29 @@ class FileLock:
             if acquired:
                 return
             if deadline is not None and time.monotonic() >= deadline:
-                who = f" (held by {holder})" if holder else ""
+                if self._legacy_pid is not None:
+                    raise LegacyLockTimeout(self._legacy_message(), self._legacy_pid)
+                who = f" ({holder})" if holder else ""
                 raise LockTimeout(
                     f"could not acquire {self.path} within {self.timeout}s{who}; "
-                    "another sherpa process is still working on this index. "
-                    "The lock frees itself the moment that process exits — "
-                    "there is nothing to delete."
+                    "confirmed: a running sherpa process holds the kernel lock "
+                    "on this index and is still working. The lock frees itself "
+                    "the moment that process exits — there is nothing to delete."
                 )
             time.sleep(_POLL_INTERVAL)
+
+    def _legacy_message(self) -> str:
+        return (
+            f"could not acquire {self.path} within {self.timeout}s: the lock "
+            f"file was written by a pre-upgrade sherpa (pid {self._legacy_pid}). "
+            "A process with that PID is running, but no kernel lock is held, "
+            "so it cannot be confirmed to be that writer — the PID may have "
+            "been reused after a crash. This is NOT a confirmed live writer, "
+            "and sherpa will not take the lock on its own. If an old-version "
+            "`sherpa init`/`sync` is running against this repository, let it "
+            "finish. If you have confirmed that none is, run "
+            f"`sherpa sync {RECOVER_FLAG}` once to take the lock over."
+        )
 
     # ---------------------------------------------------------------- holder
 
@@ -273,11 +339,18 @@ class FileLock:
 
 
 def lock_state(path: Path) -> str:
-    """Human-readable state of a lock path: ``free`` or ``held by ...``.
+    """Human-readable state of a lock path.
 
-    A lock FILE on disk proves nothing — a holder that crashed leaves one
-    behind, and it is free. This probes the actual kernel lock, which is what
-    the upgrade/rollback quiescence check needs (DECISIONS D53).
+    * ``free`` — no kernel lock; a file abandoned by a crashed new-version
+      writer is cleared as a side effect.
+    * ``held by pid N`` — CONFIRMED: that process holds the kernel lock.
+    * ``possibly held by pre-upgrade sherpa pid N (unconfirmed: no kernel
+      lock)`` — a pre-#8 lock file whose PID is alive. Nothing confirms that
+      PID is the writer; the file is left untouched.
+
+    A lock FILE on disk proves nothing by itself. This probes the actual
+    kernel lock, which is what the upgrade/rollback quiescence check needs
+    (DECISIONS D53).
     """
     probe = FileLock(path, timeout=0)
     if not Path(path).exists():
@@ -289,4 +362,4 @@ def lock_state(path: Path) -> str:
     if acquired:
         probe.release()  # also clears an abandoned lock file
         return "free"
-    return f"held by {holder}" if holder else "held"
+    return holder or "held"

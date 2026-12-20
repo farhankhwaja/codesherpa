@@ -38,6 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the embedding pass for this sync.",
     )
+    p_sync.add_argument(
+        "--recover-legacy-lock",
+        action="store_true",
+        help=(
+            "Take over a lock file left by a pre-upgrade sherpa whose owner "
+            "cannot be confirmed. Use ONLY after confirming that no "
+            "old-version `sherpa init`/`sync` is running for this repository. "
+            "Never overrides a lock that a running sherpa actually holds."
+        ),
+    )
 
     p_search = sub.add_parser("search", help="Hybrid search over the index.")
     p_search.add_argument("query", help="Natural-language, symbol, or stack-trace query.")
@@ -222,19 +232,40 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
-    from codesherpa.gitlayer.lock import LockPathError, LockTimeout, UnsupportedPlatformError
+    from codesherpa.gitlayer.lock import (
+        RECOVER_FLAG,
+        LegacyLockTimeout,
+        LockPathError,
+        LockTimeout,
+        UnsupportedPlatformError,
+    )
     from codesherpa.gitlayer.repo import NotARepositoryError, open_repo, repo_root
     from codesherpa.gitlayer.sync import sync
 
     try:
-        sync(".", quiet=args.quiet)
+        sync(".", quiet=args.quiet, recover_legacy_lock=args.recover_legacy_lock)
         root = repo_root(open_repo("."))
     except NotARepositoryError as exc:
         if not args.quiet:
             print(f"sherpa sync: {exc}", file=sys.stderr)
         return 1
+    except LegacyLockTimeout as exc:
+        # NOT the "another sync will publish" case: nothing confirms a writer
+        # exists, so the index would go stale silently on every hook. Say so
+        # even under --quiet — one line, PID only, no paths or repo names.
+        if args.quiet:
+            print(
+                "sherpa sync: index NOT updated — a lock file from a "
+                f"pre-upgrade sherpa (pid {exc.pid}, unconfirmed) is in the "
+                "way. If no old-version sherpa is running for this "
+                f"repository, run `sherpa sync {RECOVER_FLAG}` once.",
+                file=sys.stderr,
+            )
+            return 1
+        return _lock_failure("sync", exc)
     except LockTimeout as exc:
-        # another sync holds the lock and will publish; a hook stays silent
+        # confirmed: another sync holds the kernel lock and will publish; a
+        # hook stays silent
         return _lock_failure("sync", exc, quiet=args.quiet)
     except (LockPathError, UnsupportedPlatformError) as exc:
         return _lock_failure("sync", exc)
@@ -292,10 +323,20 @@ def _cmd_status(_args: argparse.Namespace) -> int:
         print(f"sherpa status: {exc}", file=sys.stderr)
         return 1
     db = default_db_path(root)
+    from codesherpa.gitlayer.lock import lock_state
+
     if not db.exists():
         print("sherpa status: no index found — run `sherpa init` first.", file=sys.stderr)
+        # Still answer "is a writer running?" (upgrade/rollback check, D53):
+        # an interrupted first index can leave lock files with no database.
+        if db.parent.is_dir():
+            sync_lock = lock_state(db.with_name(db.name + ".lock"))
+            embed_lock = lock_state(db.with_name(db.name + ".embed.lock"))
+            print(
+                f"writers:    sync lock {sync_lock} · embed lock {embed_lock}",
+                file=sys.stderr,
+            )
         return 1
-    from codesherpa.gitlayer.lock import lock_state
     from codesherpa.gitlayer.repo import head_commit_hex
     from codesherpa.retrieve import RetrievalConfig
     from codesherpa.retrieve.warm import embedding_state

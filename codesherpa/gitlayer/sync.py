@@ -94,10 +94,17 @@ class SyncStats:
     graph_verify_seconds: float = 0.0
     """Wall time hashing the stored graph for the foreign-write check."""
 
+    legacy_lock_recovered: bool = False
+    """A pre-#8 lock file was taken over at the operator's explicit request."""
+
     @property
     def head_moved(self) -> bool:
         """HEAD changed while this sync ran: the index is one sync behind."""
         return self.current_head != self.head
+
+
+SYNC_LOCK_TIMEOUT = 30.0
+"""Seconds a sync waits for the index lock before giving up."""
 
 
 def default_db_path(root: Path) -> Path:
@@ -108,8 +115,15 @@ def sync(
     repo_path: Path | str,
     db_path: Path | str | None = None,
     quiet: bool = True,
+    recover_legacy_lock: bool = False,
 ) -> SyncStats:
-    """Bring the index at ``db_path`` up to date with the repo's HEAD."""
+    """Bring the index at ``db_path`` up to date with the repo's HEAD.
+
+    ``recover_legacy_lock`` is the operator's explicit assertion that no
+    pre-upgrade sherpa is writing this index; it lets the sync take over a
+    pre-#8 lock file whose recorded PID is alive (ambiguous ownership —
+    see ``gitlayer/lock.py``). It never overrides a kernel-held lock.
+    """
     started = time.perf_counter()
     repo = open_repo(Path(repo_path))
     root = repo_root(repo)
@@ -117,8 +131,13 @@ def sync(
     db.parent.mkdir(parents=True, exist_ok=True)
 
     stats = SyncStats()
-    lock = FileLock(db.with_name(db.name + ".lock"))
+    lock = FileLock(
+        db.with_name(db.name + ".lock"),
+        timeout=SYNC_LOCK_TIMEOUT,
+        recover_legacy=recover_legacy_lock,
+    )
     with lock:
+        stats.legacy_lock_recovered = lock.recovered_legacy_pid is not None
         store = SQLiteIndexStore(db)
         try:
             _sync_locked(repo, root, store, stats, quiet=quiet, lock=lock)
@@ -132,6 +151,12 @@ def sync(
         stats.current_head = stats.head
     stats.seconds = time.perf_counter() - started
 
+    if stats.legacy_lock_recovered and not quiet:
+        print(
+            "sherpa sync: took over a lock file left by a pre-upgrade sherpa "
+            "(as requested with --recover-legacy-lock)",
+            file=sys.stderr,
+        )
     if not quiet:
         print(
             f"sherpa sync: {stats.blobs_indexed} new blobs, "

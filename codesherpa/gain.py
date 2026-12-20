@@ -55,9 +55,13 @@ _GRAPH_TOOLS = {"get_definition", "get_callers", "get_references"}
 #: chars-per-token heuristic shared with graph.textutil.estimate_tokens
 _CHARS_PER_TOKEN = 4
 
-#: how long a usage write may wait for the index write lock before the row
-#: is dropped (the store's normal busy timeout is 10 s — far too long to add
-#: to an agent-facing response for observational data)
+#: SQLite busy timeout for the usage INSERT: how long that one statement may
+#: wait for the index write lock before the row is dropped (the store's
+#: normal busy timeout is 10 s — far too long to add to an agent-facing
+#: response for observational data). This is NOT a bound on end-to-end
+#: record_call latency: the lookups before the insert, interpreter/scheduler
+#: overhead and the busy handler's own granularity come on top (a blocked
+#: call measured 184-199 ms; DECISIONS D53).
 USAGE_BUSY_TIMEOUT_MS = 150
 _STORE_BUSY_TIMEOUT_MS = 10000
 
@@ -118,6 +122,12 @@ def record_call(
 
     Called from the single dispatch wrapper in mcp_server.server — never from
     individual tools. May raise; the wrapper is responsible for catching.
+
+    Best-effort, and not tied to one index generation: this runs AFTER the
+    tool's read snapshot has closed, so ``files_spanned_tokens`` is computed
+    from the file map current now. If a publication landed in between, the
+    row pairs a response from one generation with file sizes from the next
+    (DECISIONS D53). Index state is never affected.
     """
     from codesherpa.graph.textutil import estimate_tokens
 
