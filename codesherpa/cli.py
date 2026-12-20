@@ -182,15 +182,26 @@ def _embed_pass(root, *, quiet: bool, hook_safe: bool = False) -> int:
             progress=None if quiet else _embed_progress_printer(),
             require_cached_model=hook_safe,
             defer_invalidation=hook_safe,  # hooks never absorb a full re-embed
+            # hooks never stall git behind another process's embedding run;
+            # the holder picks our chunks up (retrieve/warm.py handoff)
+            wait=not hook_safe,
         )
     finally:
         store.close()
+
+
+def _lock_failure(command: str, exc: Exception, quiet: bool = False) -> int:
+    """One clear line for a lock problem instead of a traceback."""
+    if not quiet:
+        print(f"sherpa {command}: {exc}", file=sys.stderr)
+    return 1
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from codesherpa.gitlayer.initialize import init
+    from codesherpa.gitlayer.lock import LockPathError, LockTimeout, UnsupportedPlatformError
     from codesherpa.gitlayer.repo import NotARepositoryError
 
     try:
@@ -198,6 +209,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     except NotARepositoryError as exc:
         print(f"sherpa init: {exc}", file=sys.stderr)
         return 1
+    except (LockTimeout, LockPathError, UnsupportedPlatformError) as exc:
+        return _lock_failure("init", exc)
     if args.no_embed:
         print(
             "sherpa: --no-embed: semantic search stays cold until `sherpa sync`.",
@@ -209,6 +222,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    from codesherpa.gitlayer.lock import LockPathError, LockTimeout, UnsupportedPlatformError
     from codesherpa.gitlayer.repo import NotARepositoryError, open_repo, repo_root
     from codesherpa.gitlayer.sync import sync
 
@@ -219,6 +233,11 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         if not args.quiet:
             print(f"sherpa sync: {exc}", file=sys.stderr)
         return 1
+    except LockTimeout as exc:
+        # another sync holds the lock and will publish; a hook stays silent
+        return _lock_failure("sync", exc, quiet=args.quiet)
+    except (LockPathError, UnsupportedPlatformError) as exc:
+        return _lock_failure("sync", exc)
     if not args.no_embed:
         # quiet syncs come from git hooks: embed incrementally but never
         # download a model from inside a hook (require the cache to be warm)
@@ -239,6 +258,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         print(f"sherpa search: {exc}", file=sys.stderr)
         return 1
     try:
+        # retriever.search runs in one read snapshot of the index (issue #8)
         packed = retriever.search(args.query, budget_tokens=args.budget_tokens)
         if not packed.results:
             print("sherpa search: no results.", file=sys.stderr)
@@ -275,24 +295,64 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     if not db.exists():
         print("sherpa status: no index found — run `sherpa init` first.", file=sys.stderr)
         return 1
+    from codesherpa.gitlayer.lock import lock_state
+    from codesherpa.gitlayer.repo import head_commit_hex
+    from codesherpa.retrieve import RetrievalConfig
+    from codesherpa.retrieve.warm import embedding_state
+
+    current_head = head_commit_hex(open_repo("."))
     store = SQLiteIndexStore(db)
     try:
-        counts = {
-            table: store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("blobs", "chunks", "symbols", "edges", "embeddings")
-        }
-        active = len(store.active_blobs())
-        files = len(store.files_for_ref("HEAD"))
+        # ONE snapshot: every number below describes the same publication.
+        with store.read_snapshot():
+            counts = store.index_counts()
+            last_sync = store.get_meta("last_sync")
+            indexed_head = store.get_meta("last_sync_head")
+            generation = store.generation()
+            embeddings = embedding_state(store, RetrievalConfig().embed_model)
+        pub, cache = counts["published"], counts["cache"]
         print(f"index:      {db}")
-        print(f"last sync:  {store.get_meta('last_sync') or 'never'}")
-        print(f"head:       {store.get_meta('last_sync_head') or 'unknown'}")
-        print(f"files@HEAD: {files}")
-        print(f"blobs:      {active} active / {counts['blobs']} total")
-        print(f"chunks:     {counts['chunks']}")
-        print(f"symbols:    {counts['symbols']}  edges: {counts['edges']}")
-        print(f"embeddings: {counts['embeddings']}")
+        print(f"last sync:  {last_sync or 'never'}")
+        print(f"head:       {indexed_head or 'unknown'}")
+        if indexed_head is not None and (current_head or "") != indexed_head:
+            print(
+                f"            STALE — HEAD is now {current_head or 'unborn'}; "
+                "run `sherpa sync`"
+            )
+        print(f"generation: {generation}")
+        print(f"files@HEAD: {pub['files']}")
+        print(f"blobs:      {pub['blobs']} active / {cache['blobs']} total")
+        print(f"chunks:     {pub['chunks']} published / {cache['chunks']} total")
+        print(f"symbols:    {pub['symbols']}  edges: {pub['edges']}")
+        print(
+            f"embeddings: {pub['embeddings']} published / {cache['embeddings']} total"
+            f"  (missing: {embeddings['missing']})"
+        )
+        if not embeddings["compatible"]:
+            print(
+                "            INCOMPATIBLE — vectors come from model "
+                f"{embeddings['stored_model']}; semantic search is off until a "
+                "foreground `sherpa sync` re-embeds"
+            )
+        elif embeddings["invalidation_pending"]:
+            print(
+                "            STALE — embedding text format changed; a foreground "
+                "`sherpa sync` re-embeds (hooks defer this)"
+            )
+        elif embeddings["missing"]:
+            print("            warming — run `sherpa sync` to finish embedding")
+        if cache["staged_blobs"]:
+            print(
+                f"staged:     {cache['staged_blobs']} blobs / {cache['staged_chunks']} "
+                "chunks from an unfinished sync (not published; next sync resumes)"
+            )
     finally:
         store.close()
+    # Kernel lock state, not "does a lock file exist": a crashed writer
+    # leaves a file behind that holds nothing (upgrade/rollback check, D53).
+    sync_lock = lock_state(db.with_name(db.name + ".lock"))
+    embed_lock = lock_state(db.with_name(db.name + ".embed.lock"))
+    print(f"writers:    sync lock {sync_lock} · embed lock {embed_lock}")
     return 0
 
 

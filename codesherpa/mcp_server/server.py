@@ -4,6 +4,13 @@ Seven tools over a :class:`Retriever` (frozen contract) plus git history.
 Responses are compact by default — token frugality is the product. Full
 context is fetched on demand via ``expand`` with the ``expand_id`` handles
 returned by every other tool.
+
+Reader boundary (issue #8, DECISIONS D53): the dispatch wrapper runs each
+tool body inside ONE read snapshot of the index, so everything a response
+contains — results, counts, freshness — describes a single publication.
+Usage recording happens after the snapshot is closed. The server owns one
+store connection on the event-loop thread; tool functions are synchronous and
+are called inline by the SDK, so calls never overlap on that connection.
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from codesherpa.contracts.types import SearchResult
 from codesherpa.graph.gitio import git_output
 from codesherpa.graph.recent import recent_changes as _recent_changes
 from codesherpa.graph.textutil import estimate_tokens
+from codesherpa.store.snapshot import published_view
 
 __all__ = ["create_server"]
 
@@ -51,6 +59,41 @@ def _missing_embeddings(store: Optional[IndexStore]) -> Optional[int]:
         return missing_embeddings(store)
     except Exception:
         return None
+
+
+def _embedding_notice(store: Optional[IndexStore], retriever: Retriever) -> Optional[dict]:
+    """Stale/incompatible-embeddings notice, or None when vectors are current.
+
+    Distinct from "warming" (vectors MISSING): here vectors exist but were
+    written under another embedding identity (issue #8, O5).
+    """
+    if store is None:
+        return None
+    try:
+        from codesherpa.retrieve.warm import embedding_state
+
+        model = getattr(getattr(retriever, "_config", None), "embed_model", None)
+        state = embedding_state(store, model)
+    except Exception:
+        return None
+    if not state["compatible"]:
+        return {
+            "state": "incompatible",
+            "hint": (
+                "stored vectors come from a different embedding model — semantic "
+                "search is OFF (lexical/symbol only) until a foreground "
+                "`sherpa sync` re-embeds"
+            ),
+        }
+    if state["invalidation_pending"]:
+        return {
+            "state": "stale",
+            "hint": (
+                "stored vectors predate the current embedding text format — "
+                "still usable; a foreground `sherpa sync` re-embeds them"
+            ),
+        }
+    return None
 
 
 def _result_row(result: SearchResult, with_code: bool = False) -> dict:
@@ -102,7 +145,10 @@ def create_server(
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             start = time.perf_counter()
-            text = fn(*args, **kwargs)
+            # one snapshot for the whole tool body; closed BEFORE the usage
+            # write below (a write cannot start inside a read snapshot)
+            with published_view(store):
+                text = fn(*args, **kwargs)
             if analytics_on:
                 try:
                     gain.record_call(
@@ -138,6 +184,7 @@ def create_server(
         packed = retriever.search(query, budget_tokens=budget_tokens)
         results = list(packed.results)
         missing = _missing_embeddings(store)
+        embeddings = _embedding_notice(store, retriever)
         # the budget bounds the *response*: the JSON envelope (breadcrumbs,
         # expand_ids, metadata) counts too, so trim trailing results to fit
         while True:
@@ -155,6 +202,8 @@ def create_server(
                         "symbol-only; run `sherpa sync` to finish embedding"
                     ),
                 }
+            if embeddings:
+                payload["embeddings"] = embeddings
             text = _compact(payload)
             if estimate_tokens(text) <= budget_tokens or not results:
                 if len(results) < len(packed.results):
@@ -204,6 +253,20 @@ def create_server(
         code body — cheaper than re-reading the file."""
         result = retriever.expand(expand_id)
         if result is None:
+            # Never serve deactivated source. Tell a stale handle (the chunk
+            # exists but its file changed or was removed since) apart from an
+            # id that never existed, so the agent knows to search again.
+            if store is not None and store.get_chunk(expand_id) is not None:
+                return _compact(
+                    {
+                        "expand_id": expand_id,
+                        "error": "stale expand_id",
+                        "hint": (
+                            "this chunk is no longer in the published index "
+                            "(its file changed or was removed) — re-run the search"
+                        ),
+                    }
+                )
             return _compact({"expand_id": expand_id, "error": "unknown expand_id"})
         chunk = result.chunk
         return _compact(
@@ -222,20 +285,37 @@ def create_server(
         Check this if results look stale, then run `sherpa sync`."""
         status: dict = {"repo": repo}
         try:
-            status["head"] = git_output(repo, "rev-parse", "HEAD").strip()[:12]
+            full_head: Optional[str] = git_output(repo, "rev-parse", "HEAD").strip()
         except Exception:  # not a git repo / git missing — still report the rest
-            status["head"] = None
+            full_head = None
+        status["head"] = full_head[:12] if full_head else None
         if store is not None:
             status["active_blobs"] = len(store.active_blobs())
             status["last_sync"] = store.get_meta("last_sync")
-            status["last_sync_head"] = (store.get_meta("last_sync_head") or "")[:12] or None
+            synced_head = store.get_meta("last_sync_head") or ""
+            status["last_sync_head"] = synced_head[:12] or None
             status["indexed_files"] = len(store.files_for_ref("HEAD"))
+            generation = store.get_meta("index_generation")
+            if generation is not None:
+                status["generation"] = int(generation)
+            # Honest freshness (issue #8, O8): the index describes
+            # last_sync_head; if HEAD has moved on, say so.
+            if full_head is not None:
+                status["stale"] = full_head != synced_head
+                if status["stale"]:
+                    status["stale_hint"] = (
+                        "index is behind HEAD — results describe last_sync_head; "
+                        "run `sherpa sync`"
+                    )
             missing = _missing_embeddings(store)
             if missing is not None:
                 status["missing_embeddings"] = missing
                 status["warming"] = missing > 0
                 if missing > 0:
                     status["hint"] = "run `sherpa sync` to finish embedding"
+            embeddings = _embedding_notice(store, retriever)
+            if embeddings:
+                status["embeddings"] = embeddings
         else:
             status["note"] = "no index store attached"
         return _compact(status)

@@ -20,6 +20,7 @@ from codesherpa.contracts.types import (
     SymbolNode,
 )
 from codesherpa.graph.textutil import estimate_tokens
+from codesherpa.store.snapshot import in_published_view
 
 __all__ = ["SymbolGraph"]
 
@@ -55,6 +56,9 @@ def _date_fraction(iso_date: Optional[str]) -> float:
 
 class SymbolGraph:
     """Graph queries backed by any IndexStore implementation.
+
+    Every public query runs inside one read snapshot of the store (issue #8):
+    the definitions, edges and chunks it combines come from one publication.
 
     ``recency`` maps file paths to the ISO date of their last change (see
     :func:`codesherpa.graph.gitio.last_change_dates`); it only affects
@@ -167,6 +171,7 @@ class SymbolGraph:
 
     # -------------------------------------------------------------- public
 
+    @in_published_view
     def get_definition(self, symbol: str) -> list[SearchResult]:
         """Definition chunk(s) for an exact symbol name, best first."""
         nodes = sorted(
@@ -183,6 +188,7 @@ class SymbolGraph:
                 results.append(result)
         return results
 
+    @in_published_view
     def get_callers(self, symbol: str, limit: int = 10) -> list[SearchResult]:
         """Ranked callers of ``symbol`` — never an unordered dump."""
         pairs = []
@@ -195,6 +201,7 @@ class SymbolGraph:
             self._store.get_definitions(symbol), pairs, limit
         )
 
+    @in_published_view
     def get_references(self, symbol: str, limit: int = 20) -> list[SearchResult]:
         """Ranked reference sites (references, calls, imports) for a symbol."""
         pairs = []
@@ -210,6 +217,7 @@ class SymbolGraph:
             self._store.get_definitions(symbol), pairs, limit
         )
 
+    @in_published_view
     def neighbors(self, symbol: str, limit: int = 10) -> list[SearchResult]:
         """Ranked 1-hop neighborhood of a symbol, for graph expansion (§7.5.5).
 

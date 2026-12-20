@@ -147,3 +147,36 @@ CREATE TABLE IF NOT EXISTS usage (
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
+
+-- Staging area for an in-flight sync (issue #8, DECISIONS D53). A blob that
+-- needs indexing is parsed outside any transaction and written HERE — never
+-- into blobs/chunks/chunks_fts — so an unpublished or failed sync cannot
+-- change result sets, BM25 corpus statistics, has_blob, or status counts.
+-- The publish transaction moves staged rows into the real tables together
+-- with activation, the file mapping, the graph and the sync metadata, then
+-- deletes them: after a successful sync both tables are empty.
+--
+-- NO reader query and no IndexStore contract method touches these tables.
+-- Rows left by a crashed sync are reconciled at the start of the next one
+-- (reused only for the same blob at the same path/language, else dropped).
+-- Additive: binaries that predate these tables simply ignore them, and
+-- because a staged blob is not in `blobs` they index it normally.
+CREATE TABLE IF NOT EXISTS staged_blobs (
+    blob_hash  TEXT PRIMARY KEY,
+    language   TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    path       TEXT NOT NULL      -- the path the chunks were built for
+);
+
+CREATE TABLE IF NOT EXISTS staged_chunks (
+    chunk_id   TEXT PRIMARY KEY,
+    blob_hash  TEXT NOT NULL,
+    byte_start INTEGER NOT NULL,
+    byte_end   INTEGER NOT NULL,
+    file_path  TEXT NOT NULL,
+    language   TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    breadcrumb TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_staged_chunks_blob ON staged_chunks(blob_hash, byte_start);
