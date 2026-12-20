@@ -388,3 +388,233 @@ Gates re-run on this branch, thresholds unchanged:
 Identical to main (0.974 / 0.869) — retrieval quality unchanged, as expected
 for a pure indexing-path change. Full suite 363 passed (was 351; +12 added,
 none removed). Golden Test green, including `GOLDEN_DEEP=1`.
+
+## 2026-12-20 — Issue #8 (fix/issue-8-atomic-publication) — atomic publication: before/after
+
+Base `2482ec7` (exported tree) vs this branch, same machine (Apple M4,
+Python 3.12.13, CPU), same venv, same corpus generator, run back to back.
+Local measurements on a developer laptop, single run each unless a median is
+stated — not reference-hardware numbers. No threshold changed.
+
+**Sync cost.** Synthetic corpus from `codesherpa.bench.build_corpus`;
+no-op and incremental are medians of 5 (incremental = one appended line in
+one file, committed).
+
+| corpus | revision | cold sync | cold LOC/s | no-op sync | 1-file sync | peak RSS |
+|---|---|---|---|---|---|---|
+| 400 modules (18,200 LOC; 3,400 symbols, 5,600 edges) | base | 0.339 s | 53,638 | 0.078 s | 0.085 s | 66 MB |
+| | branch | 0.334 s | 54,443 | 0.106 s | 0.114 s | 69 MB |
+| 2,000 modules (91,000 LOC; 17,000 symbols, 28,000 edges) | base | 1.572 s | 57,895 | 0.441 s | 0.433 s | 120 MB |
+| | branch | 1.466 s | 62,070 | 0.545 s | 0.551 s | 122 MB |
+| this repository (194 blobs, 26,420 LOC; 1,158 symbols, 4,037 edges) | base | 0.546 s | 48,403 | 0.101 s | — | 61 MB |
+| | branch | 0.549 s | 48,083 | 0.119 s | — | 63 MB |
+
+- Cold indexing: no measurable change (within run-to-run noise, which was
+  about ±7 % between repeats). The ≥ 2,000 LOC/s criterion holds with wide
+  margin. Index size unchanged (30.8 MB at 2,000 modules).
+- **REGRESSION — no-op and one-file sync are slower: +0.10 s (+24 %) at
+  2,000 modules, +0.028 s (+35 %) at 400, +0.018 s (+18 %) on this repo.**
+  Across three repeats at 2,000 modules the no-op delta ranged +0.10 to
+  +0.17 s (+24 % to +42 %). Cause: the R01 foreign-write check. Every sync
+  now hashes the graph it computed and the graph stored in the database
+  (`graph_verify_seconds` below is the stored half) and compares both with
+  the publication record. The cost is linear in graph size and is paid even
+  when nothing changed. It was not tuned away; it is flagged for owner
+  review (O4). Not measured on a grafana-scale tree.
+
+**Inside the sync (branch only; base has no single publication).**
+
+| corpus | publish transaction, cold | publish transaction, no-op | stored-graph digest, no-op |
+|---|---|---|---|
+| 400 modules | 0.041 s | 0.029 s | 0.010 s |
+| 2,000 modules | 0.175 s | 0.162 s | 0.049 s |
+| this repository | 0.149 s | 0.017 s | 0.008 s |
+
+The publish transaction is the only time the index write lock is held by a
+sync; other writers (an embedding batch, a usage row) wait for it. At 2,000
+modules that is ~0.17 s for a cold publication of the whole corpus. During
+31 alternating two-commit publications with a concurrent reader: median
+0.170 s, max 0.576 s.
+
+**Readers while a writer publishes** (2,000 modules; one reader thread
+calling `SymbolGraph.get_callers` + `get_definition` in a loop on its own
+connection; the writer is a thread in the SAME process alternating two
+commits, so the maxima include GIL contention):
+
+| | idle p50 / p95 / max | while publishing p50 / p95 / max |
+|---|---|---|
+| base | 0.023 / 0.025 / 0.14 ms | 0.011 / 0.061 / 82 ms |
+| branch | 0.027 / 0.030 / 0.22 ms | 0.061 / 0.123 / 126 ms |
+
+- Snapshot overhead when idle: +0.004 ms per pair of calls.
+- The base "while publishing" figures are NOT a like-for-like baseline: its
+  loop completed 3.6× more calls because it repeatedly read the empty or
+  half-written graph the old publication exposed (the defect being fixed),
+  which is faster than reading a full one. The branch numbers are the
+  honest cost of reading a complete generation every time.
+- WAL high-water mark over the run: 17.2 MB on both revisions.
+
+**Writer contention.** 300 usage-row writes, 10 ms apart, during the same
+publication loop: base p50 17.4 / p95 67.6 / max 154 ms; branch p50 5.2 /
+p95 152 / max 177 ms, 300 of 300 recorded, 0 dropped. The branch p95 sits
+at the 150 ms cap by design: a usage write now waits for a whole publication
+(one long transaction) instead of slotting between eight short commits, and
+is dropped rather than waiting longer. No drop occurred in this run; the
+drop path is exercised by `tests/test_usage_drops.py`. Usage totals are a
+lower bound whenever the index is being written.
+
+**Embedding writes** (2,000 chunks, 768-dim stub encoder so only storage is
+timed, batch 32, concurrent reader thread): base 0.567 s total, ~9.0 ms per
+batch; branch 0.600 s, ~9.5 ms per batch (one transaction per batch, plus
+the embed lock). Reader during embedding: base p50 0.026 / p95 0.082 / max
+2.1 ms; branch p50 0.028 / p95 0.099 / max 16.3 ms. Real-model inference
+time is unaffected (it runs outside every transaction) and was not
+re-measured.
+
+**Retrieval gate** — `python eval/run_eval.py --repo <fresh fixture copy>
+--retriever codesherpa.retrieve:build_eval_retriever --mode all`, each
+revision on its own freshly indexed copy of the fixture:
+
+    base 2482ec7
+    mode      recall@5     MRR   p50 ms   p95 ms  misses
+    hybrid       0.974   0.869    185.4    196.8  q28
+    bm25         0.744   0.611      0.3      0.3  q26,q27,q28,q29,q30,q31,q32,q33,q34,q38
+    vector       0.795   0.714     17.5     24.7  q01,q04,q15,q19,q22,q28,q32,q38
+    GATE: PASS
+
+    branch
+    mode      recall@5     MRR   p50 ms   p95 ms  misses
+    hybrid       0.974   0.869    188.1    198.4  q28
+    bm25         0.744   0.611      0.2      0.2  q26,q27,q28,q29,q30,q31,q32,q33,q34,q38
+    vector       0.795   0.714     19.6     28.4  q01,q04,q15,q19,q22,q28,q32,q38
+    GATE: PASS
+
+Same recall, MRR and miss lists on both revisions. Latency differences are
+within laptop noise; these are measured local numbers, not the D41
+reference-hardware calibration.
+
+**Graph expansion, paired (R05)** — production hybrid pipeline via
+`tests/support/expansion_factories.py`, differing only in
+`RetrievalConfig.expansion_enabled`; `--mode hybrid`, fresh fixture copy per
+run:
+
+| revision | expansion ON recall@5 / MRR | expansion OFF recall@5 / MRR | delta (ON − OFF) |
+|---|---|---|---|
+| base 2482ec7 | 0.974 / 0.869 | 0.974 / 0.869 | 0.000 / 0.000 |
+| branch | 0.974 / 0.869 | 0.974 / 0.869 | 0.000 / 0.000 |
+
+Between-revision difference: 0.000 in every cell. §13 "expansion recall@5
+non-decreasing" holds; `tests/test_run_eval.py::
+test_graph_expansion_does_not_reduce_recall` is unchanged and green.
+
+**Suite.** 481 tests collected, all passing (`python -m pytest -x -q -rs`;
+was 382; +99 new, none removed or edited). Golden Test green, including
+`GOLDEN_DEEP=1`; `tests/test_golden_embeddings.py` green. Failing-first:
+the 99 new tests run against an export of `2482ec7` give 72 failed, 23
+errored (APIs that do not exist there) and 4 passed (two lock
+mutual-exclusion tests the old lock already satisfied, self-committing
+mutators, and the non-empty-blob-has-a-chunk invariant).
+
+**Not measured:** a grafana-scale repository; network filesystems; Linux
+(this run is macOS; CI is the Linux evidence); usage-drop rate under real
+agent traffic; a paid A/B run (none was run or authorised).
+
+## 2026-12-20 — Issue #8 remediation — corrections and additions to the entry above
+
+Appended after independent review and the independent Verifier run on
+`d3297dd`. The entry above is left exactly as written; where the two differ,
+this one is the corrected reading.
+
+**Environment correction.** The entry above says "same venv". That venv had
+`transformers` 5.13.0, outside the declared `>=5.16,<5.17`: its numbers and
+test results come from an environment the project does not declare as
+supported. The gates were re-run in a fresh Python 3.12.13 environment built
+from the unchanged `pyproject.toml` (`uv venv --python 3.12` +
+`uv pip install -e ".[dev]"`; 73 packages; `uv pip check`: all compatible):
+transformers 5.16.1, mcp 1.30.0, tree-sitter 0.26.0,
+tree-sitter-language-pack 1.12.2, torch 2.16.0, sentence-transformers 6.3.0,
+sqlite-vec 0.1.9, pygit2 1.21.0, numpy 2.5.5, tokenizers 0.23.3,
+huggingface-hub 1.33.0, pytest 9.2.0, hypothesis 6.177.1. Results of that
+re-run are in the "supported environment" block at the end of this entry.
+The timing tables above were not re-measured in it.
+
+**No-op sync regression — representative figure.** The headline above,
+"+0.10 s (+24 %)" at 2,000 modules, is the favourable end of its own range
+(the logged base run, 0.441 s, was slow). Independent Verifier, three
+back-to-back repeats, median of 9 no-op syncs each:
+
+| 2,000 modules | base | branch | delta |
+|---|---|---|---|
+| no-op sync | 0.405 s | 0.540 s | +0.135 s (**about +33 %**) |
+| one-file sync | 0.422 s | 0.539 s | +28 % |
+| cold sync | 1.46–1.50 s | 1.43–1.46 s | unchanged |
+
+400 modules: 0.074 s → 0.100 s (+35 %), as logged above. **About +33 % is
+the representative number.** The implementer's figures above (+24 % logged;
++31 % and +42 % in two earlier repeats) stand as recorded.
+
+**Attribution correction.** The entry above gives the foreign-write check as
+the cause. Only part is measured as such: hashing the stored graph is
+0.049 s of the roughly 0.10–0.135 s. The remainder was not separately
+measured; it includes canonicalising and hashing the newly computed graph
+and other per-sync work added by the change (known-blob listing, chunkless
+probe, file-map comparison, publication-record read). The regression should
+not be read as "all hashing".
+
+**Owner decision (2026-12-20).** The no-op sync regression is accepted for
+issue #8 in favour of correctness; foreign-write detection is not weakened;
+optimisation is deferred to a separate follow-up issue. Large-repository
+scalability remains unverified — nothing was measured at grafana scale.
+
+**Usage latency — what "150 ms" means.** 150 ms is the SQLite busy timeout
+for the usage INSERT, not an end-to-end bound. End-to-end measurements, all
+preserved: max 177 ms and p95 152 ms across 300 writes during the
+publication loop (above); 184–199 ms for each of three calls blocked by a
+held write lock (independent Verifier). Rows blocked that long are dropped;
+no response waits for the store's normal 10 s timeout.
+
+**Usage rows can span generations.** A usage row is written after the
+tool's read snapshot closes, so its `files_spanned_tokens` (and the "context
+avoided" estimate built on it) may use a newer file map than the response.
+Telemetry is best-effort; index state is unaffected.
+
+**Failing-first evidence — corrected breakdown** of "72 failed, 23 errored,
+4 passed" on base `2482ec7` (the tally itself is exact):
+
+| Outcome on base | Tests |
+|---|---|
+| behavioural assertion reproducing a listed defect | 20 |
+| assertion about reporting/metadata base does not have (no defect reproduced) | 6 |
+| failed because a new API does not exist on base | 46 |
+| blocked before the test body ran (collection or fixture error) | 23 |
+| passed — preserved invariants | 4 |
+
+Not shown red-for-the-right-reason by the base run: staging isolation,
+migration/repair, embedding exclusion, usage drops. Independent evidence for
+those: Verifier mutation run (11 of 12 mutants killed; survivor a redundant
+check) and attacks using the real base code (0 failures). The 18
+remediation tests in `tests/test_lock_legacy.py` fail to import on the
+pre-remediation head (new API); the behaviour was reproduced on that head by
+the Verifier (finding 2).
+
+**Supported environment — gates on the remediation code** (fresh venv
+described above; macOS, Apple M4, Python 3.12.13, transformers 5.16.1):
+
+    python -m pytest -x -q -rs                     499 collected, all passed, no skips
+    python -m pytest tests/test_golden.py -q       passed
+    GOLDEN_DEEP=1 python -m pytest tests/test_golden.py -q    passed
+    python -m pytest tests/test_golden_embeddings.py -q       passed
+    python eval/run_eval.py --repo <fresh fixture copy> \
+        --retriever codesherpa.retrieve:build_eval_retriever --mode all
+
+    mode      recall@5     MRR   p50 ms   p95 ms  misses
+    hybrid       0.974   0.869    155.0    169.2  q28
+    bm25         0.744   0.611      0.2      0.2  q26,q27,q28,q29,q30,q31,q32,q33,q34,q38
+    vector       0.795   0.714     17.0     24.3  q01,q04,q15,q19,q22,q28,q32,q38
+    GATE: PASS
+
+499 = 481 + 18 new legacy-lock tests (`tests/test_lock_legacy.py`); no test
+removed or edited. Recall, MRR and miss lists equal the earlier runs, so the
+unsupported environment did not change the retrieval result. Latency is a
+local laptop measurement, not the D41 reference calibration. Still not run:
+CI / Linux, and the base-vs-branch timing tables in this environment.

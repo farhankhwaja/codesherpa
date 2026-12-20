@@ -172,6 +172,14 @@ Analytics are **local-only**: rows live in your repo's own
 values are privacy-preserving by construction — the sha256 of each query
 (never the text), counts, and token sums; never code, never file paths.
 Disable entirely with `analytics=False` in `RetrievalConfig`.
+Recording is **best-effort**: a call made while the index is being written
+is answered immediately and its usage row is dropped rather than delaying
+the response. Drops are counted (a bare count — no query, path or code) and
+`sherpa gain` then says the totals are a lower bound. A zero count does not
+prove nothing was dropped, so treat every total as "at least". A usage row
+is written after the response, so its file-size figures (the input to
+"context avoided") can come from a newer index generation than the response
+they describe.
 `sherpa gain --html` writes a self-contained single-file report
 (no network requests) you can screenshot or share.
 
@@ -194,6 +202,31 @@ Disable entirely with `analytics=False` in `RetrievalConfig`.
   (≤1024 tokens/text after a real 10 GB+ RSS incident with single-line JSONL
   data files — DECISIONS D38); cold init on a ~30–40 kLOC repo runs 1–4 min
   on CPU.
+
+- **Indexing needs a POSIX system and a local filesystem.** `sherpa init`
+  and `sherpa sync` serialize writers with `fcntl.flock`; on a platform
+  without it (native Windows) they stop with an "unsupported platform" error
+  instead of running unlocked. Use WSL there. `flock` and SQLite WAL are not
+  reliable on network mounts.
+- **Publication is atomic; freshness is not instant.** A sync publishes one
+  commit in one transaction, and readers see the previous index until it
+  commits. If `HEAD` moves while a sync runs, the index describes the commit
+  the sync started from — `sherpa status` and `index_status` say `STALE` and
+  name both commits until the next sync. Embeddings are filled in by a
+  separate pass; until it finishes, results come from the lexical and symbol
+  channels and the response says so.
+- **Upgrade and downgrade with writers stopped.** Old and new versions must
+  not write the same index at the same time. DECISIONS.md D53 has both
+  procedures; when rolling back, run `sherpa status` *before* uninstalling.
+  A lock file left by an older sherpa whose PID is still alive is never
+  taken automatically: `sherpa status` shows it as "possibly held …
+  (unconfirmed)", and once you have confirmed no old sherpa is running,
+  `sherpa sync --recover-legacy-lock` takes it over. If the repository had
+  no index yet, run `sherpa init` afterwards: the recovery sync builds the
+  index but does not install the git hooks or update `.gitignore`.
+- **No-op syncs are slower than before the atomic-publication change**
+  (about +33 % at 17k symbols; accepted for correctness, see EVAL_LOG.md).
+  Sync cost on very large repositories has not been re-measured.
 
 ## vs. other tools
 

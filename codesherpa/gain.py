@@ -24,6 +24,16 @@ The ``usage`` table is observational, not index state: it is excluded from
 golden projections (a rebuilt index has no history of who queried it) and
 never synced anywhere. Recording is best-effort: a failure logs a warning
 and NEVER fails the query (enforced at the MCP dispatch wrapper).
+
+BEST-EFFORT MEANS INCOMPLETE (issue #8, O9). A usage row is written with a
+short busy timeout; if the index is being written at that moment (a sync is
+publishing) the row is DROPPED rather than delaying the agent's response.
+Every drop is counted — count only, no query, arguments, paths or code — and
+the count is persisted in ``meta['usage_dropped']`` with the next row that
+does get recorded. Reports always state that totals are a lower bound when
+drops are known, and a zero counter is NOT proof of complete telemetry: drops
+in a process that exited before its next recorded call are never persisted.
+Do not present usage totals as complete measurements.
 """
 
 from __future__ import annotations
@@ -44,6 +54,30 @@ _GRAPH_TOOLS = {"get_definition", "get_callers", "get_references"}
 
 #: chars-per-token heuristic shared with graph.textutil.estimate_tokens
 _CHARS_PER_TOKEN = 4
+
+#: SQLite busy timeout for the usage INSERT: how long that one statement may
+#: wait for the index write lock before the row is dropped (the store's
+#: normal busy timeout is 10 s — far too long to add to an agent-facing
+#: response for observational data). This is NOT a bound on end-to-end
+#: record_call latency: the lookups before the insert, interpreter/scheduler
+#: overhead and the busy handler's own granularity come on top (a blocked
+#: call measured 184-199 ms; DECISIONS D53).
+USAGE_BUSY_TIMEOUT_MS = 150
+_STORE_BUSY_TIMEOUT_MS = 10000
+
+DROPPED_KEY = "usage_dropped"
+
+#: drops not yet persisted, per database path (process-local, counts only)
+_pending_drops: dict[str, int] = {}
+
+
+def _drop_key(store) -> str:
+    return str(getattr(store, "db_path", id(store)))
+
+
+def pending_drops(store) -> int:
+    """Drops this process has counted but not yet persisted."""
+    return _pending_drops.get(_drop_key(store), 0)
 
 
 def _utc_now_iso() -> str:
@@ -88,6 +122,12 @@ def record_call(
 
     Called from the single dispatch wrapper in mcp_server.server — never from
     individual tools. May raise; the wrapper is responsible for catching.
+
+    Best-effort, and not tied to one index generation: this runs AFTER the
+    tool's read snapshot has closed, so ``files_spanned_tokens`` is computed
+    from the file map current now. If a publication landed in between, the
+    row pairs a response from one generation with file sizes from the next
+    (DECISIONS D53). Index state is never affected.
     """
     from codesherpa.graph.textutil import estimate_tokens
 
@@ -123,25 +163,55 @@ def record_call(
     else:
         path_taken = None  # expand / index_status / recent_changes: n/a
 
-    store.conn.execute(
-        "INSERT INTO usage (ts, tool, query_hash, path_taken, tokens_returned,"
-        " budget_tokens, latency_ms, results_count, files_count,"
-        " files_spanned_tokens, expanded) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            _utc_now_iso(),
-            tool,
-            query_hash(_primary_text(kwargs)),
-            path_taken,
-            estimate_tokens(response_text),
-            kwargs.get("budget_tokens"),
-            round(latency_ms, 3),
-            results_count,
-            len(paths),
-            files_spanned_tokens,
-            1 if tool == "expand" else 0,
-        ),
+    row = (
+        _utc_now_iso(),
+        tool,
+        query_hash(_primary_text(kwargs)),
+        path_taken,
+        estimate_tokens(response_text),
+        kwargs.get("budget_tokens"),
+        round(latency_ms, 3),
+        results_count,
+        len(paths),
+        files_spanned_tokens,
+        1 if tool == "expand" else 0,
     )
-    store.conn.commit()
+    key = _drop_key(store)
+    conn = store.conn
+    transaction = getattr(store, "transaction", None)
+    conn.execute(f"PRAGMA busy_timeout={USAGE_BUSY_TIMEOUT_MS}")
+    try:
+        with transaction() if transaction is not None else conn:
+            conn.execute(
+                "INSERT INTO usage (ts, tool, query_hash, path_taken, tokens_returned,"
+                " budget_tokens, latency_ms, results_count, files_count,"
+                " files_spanned_tokens, expanded) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+            owed = _pending_drops.get(key, 0)
+            if owed:
+                # flush earlier drops with this successful write (count only)
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(CAST(value AS INTEGER) + ? AS TEXT)",
+                    (DROPPED_KEY, str(owed), owed),
+                )
+        _pending_drops.pop(key, None)
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+        # The index is being written. Dropping is the designed behavior;
+        # the diagnostic carries the tool name and nothing else.
+        _pending_drops[key] = _pending_drops.get(key, 0) + 1
+        logger.warning(
+            "sherpa gain: usage row for %s not recorded (index busy); "
+            "%d dropped so far in this process — usage totals are a lower bound",
+            tool,
+            _pending_drops[key],
+        )
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={_STORE_BUSY_TIMEOUT_MS}")
 
 
 # --------------------------------------------------------------- reporting
@@ -163,6 +233,10 @@ class GainReport:
     expands: int = 0
     files_spanned_tokens: int = 0
     daily: list = field(default_factory=list)  # [(date, count)] ascending
+    dropped: int = 0
+    """Calls KNOWN to have gone unrecorded (index busy). A lower bound, and
+    not windowed: it covers the whole life of the index. Zero does not prove
+    that every call was recorded."""
 
     @property
     def estimated_avoided(self) -> int:
@@ -192,6 +266,13 @@ def usage_report(conn: sqlite3.Connection, since: Optional[str], label: str) -> 
     ).fetchall()
 
     report = GainReport(since_label=label, total=len(rows))
+    try:
+        dropped_row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (DROPPED_KEY,)
+        ).fetchone()
+        report.dropped = int(dropped_row[0]) if dropped_row else 0
+    except (sqlite3.Error, ValueError, TypeError):
+        report.dropped = 0
     if not rows:
         return report
 
@@ -250,8 +331,23 @@ def render_terminal(report: GainReport) -> str:
         " (estimate — see README methodology)",
         "",
         "  All numbers are local-only; disable with analytics=False.",
+        "  " + completeness_note(report),
     ]
     return "\n".join(lines)
+
+
+def completeness_note(report: GainReport) -> str:
+    """One honest sentence about how complete the recorded usage is."""
+    if report.dropped:
+        return (
+            f"Recording is best-effort: at least {report.dropped:,} call(s) were NOT "
+            "recorded because the index was being written — totals are a lower bound."
+        )
+    return (
+        "Recording is best-effort: calls made while the index is being written "
+        "can go unrecorded, so totals are a lower bound (no drops are on record, "
+        "which does not prove there were none)."
+    )
 
 
 # --------------------------------------------------------------- HTML
@@ -372,6 +468,6 @@ distinct file the served chunks came from, minus what was served — an
 estimate of what an agent without sherpa would have read instead. It is an
 estimate, not a measurement; see the README methodology section.</p></section>
 <footer>sherpa · analytics are local-only (no telemetry) · disable with
-analytics=False</footer>
+analytics=False<br>{escape(completeness_note(report))}</footer>
 </body></html>
 """

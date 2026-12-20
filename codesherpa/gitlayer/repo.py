@@ -41,26 +41,45 @@ def head_commit_hex(repo: pygit2.Repository) -> str | None:
     return str(repo.head.target)
 
 
-def head_tree_blobs(repo: pygit2.Repository) -> dict[str, str]:
-    """path -> blob hash for every regular-file blob in the HEAD tree.
+def resolve_head(repo: pygit2.Repository) -> tuple[str | None, pygit2.Tree | None]:
+    """Resolve HEAD exactly once -> (commit hex, its tree).
 
-    Symlinks (mode 120000) and submodules (commit entries) are excluded; an
-    unborn HEAD (fresh repo, no commits) yields an empty mapping.
+    The returned tree is an immutable git object: a sync that walks it, reads
+    blobs through it and records the commit hex is pinned to ONE revision no
+    matter how HEAD moves meanwhile (issue #8). ``(None, None)`` for an
+    unborn HEAD (fresh repo, no commits).
     """
     if repo.head_is_unborn:
+        return None, None
+    commit = repo[repo.head.target].peel(pygit2.Commit)
+    return str(commit.id), commit.tree
+
+
+def tree_blobs(repo: pygit2.Repository, tree: pygit2.Tree | None) -> dict[str, str]:
+    """path -> blob hash for every regular-file blob under ``tree``.
+
+    Symlinks (mode 120000) and submodules (commit entries) are excluded;
+    ``None`` (unborn HEAD) yields an empty mapping.
+    """
+    if tree is None:
         return {}
     result: dict[str, str] = {}
 
-    def walk(tree: pygit2.Tree, prefix: str) -> None:
-        for entry in tree:
+    def walk(node: pygit2.Tree, prefix: str) -> None:
+        for entry in node:
             path = f"{prefix}{entry.name}"
             if entry.type_str == "tree":
                 walk(repo[entry.id], f"{path}/")
             elif entry.type_str == "blob" and not stat.S_ISLNK(entry.filemode):
                 result[path] = str(entry.id)
 
-    walk(repo[repo.head.target].tree, "")
+    walk(tree, "")
     return result
+
+
+def head_tree_blobs(repo: pygit2.Repository) -> dict[str, str]:
+    """path -> blob hash for every regular-file blob in the HEAD tree."""
+    return tree_blobs(repo, resolve_head(repo)[1])
 
 
 def read_blob(repo: pygit2.Repository, blob_hash: str) -> bytes:

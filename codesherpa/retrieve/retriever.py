@@ -10,6 +10,14 @@ search() order of operations:
 5. 1-hop graph expansion of the top 10 with a x0.6 score discount
    (config-toggleable).
 6. Budget-aware packing (never exceeds budget_tokens).
+
+Reader boundary (issue #8, DECISIONS D53): every public method runs inside
+ONE read snapshot of the store (``published_view``), so a call sees a single
+publication — activation, file mapping, graph and metadata as one sync
+committed them — even when used directly, without the MCP server. State
+derived from the index (the size-aware blend weight) is keyed on the
+published generation and refreshed when it changes; ``expand`` only serves
+chunks that are part of the published view.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ from codesherpa.retrieve.router import (
     split_identifier,
 )
 from codesherpa.retrieve.tokens import result_token_cost
+from codesherpa.store.snapshot import blob_is_active, published_view
 
 
 def _parse_node_id(node_id: str) -> tuple[str, int, int, str]:
@@ -66,11 +75,10 @@ class HybridRetriever(Retriever):
         self._embedder = embedder
         self._config = config or RetrievalConfig()
         self._reranker = reranker
-        weight = self._config.rerank_blend_vector_weight
-        if weight is None:  # size-aware auto (D45)
-            small = len(store.active_blobs()) <= RetrievalConfig.SMALL_INDEX_ACTIVE_BLOBS
-            weight = 4.0 if small else 1.0
-        self._blend_vector_weight = float(weight)
+        self._blend_vector_weight = 1.0
+        self._weight_generation: Optional[str] = None
+        with published_view(store):
+            self._refresh_generation_state(force=True)
         if self._config.rerank_enabled and self._reranker is None:
             self._reranker = CrossEncoderReranker(
                 self._config.reranker_model,
@@ -81,6 +89,46 @@ class HybridRetriever(Retriever):
         """'router' or 'dense' — which path answered the most recent
         ``search()`` call. Observational only (read by the usage-analytics
         wrapper in mcp_server); never feeds back into retrieval."""
+
+    # ------------------------------------------- generation-dependent state
+
+    def _refresh_generation_state(self, force: bool = False) -> None:
+        """Recompute index-derived state when the published generation moved.
+
+        A long-lived retriever (the MCP server) outlives many syncs; the
+        size-aware blend weight (D45) must follow the index it is answering
+        from, not the one it was constructed over. Stores that never publish
+        a generation (test doubles) compute it once, as before.
+        """
+        generation = self._meta("index_generation")
+        if not force and generation == self._weight_generation:
+            return
+        self._weight_generation = generation
+        weight = self._config.rerank_blend_vector_weight
+        if weight is None:  # size-aware auto (D45)
+            small = len(self._store.active_blobs()) <= RetrievalConfig.SMALL_INDEX_ACTIVE_BLOBS
+            weight = 4.0 if small else 1.0
+        self._blend_vector_weight = float(weight)
+
+    def _meta(self, key: str) -> Optional[str]:
+        """Store metadata, tolerating minimal store doubles without it."""
+        getter = getattr(self._store, "get_meta", None)
+        return getter(key) if getter is not None else None
+
+    def _dense_channel_usable(self) -> bool:
+        """May stored vectors be searched with this retriever's embedder?
+
+        Never mix embedding identities (issue #8, O5): vectors written by a
+        DIFFERENT model live in another space (often another dimension), so a
+        query vector from the configured model must not be compared with
+        them. The dense channel is skipped — lexical and symbol channels
+        still answer — until a foreground ``sherpa sync`` re-embeds.
+        """
+        model = getattr(self._embedder, "model_name", None)
+        stored = self._meta("embed_tag")
+        if not model or not stored:
+            return True
+        return (stored.rpartition("|text=")[0] or stored) == model
 
     # --------------------------------------------------------------- helpers
 
@@ -219,24 +267,28 @@ class HybridRetriever(Retriever):
     # ---------------------------------------------------------------- search
 
     def search(self, query: str, budget_tokens: int = 4000) -> PackedContext:
-        router_hits = self._router_results(query)
-        if router_hits:
-            self.last_search_path = "router"
-            return pack_results(query, router_hits, budget_tokens)
-        self.last_search_path = "dense"
-        return pack_results(query, self._dense_candidates(query), budget_tokens)
+        with published_view(self._store):
+            self._refresh_generation_state()
+            router_hits = self._router_results(query)
+            if router_hits:
+                self.last_search_path = "router"
+                return pack_results(query, router_hits, budget_tokens)
+            self.last_search_path = "dense"
+            return pack_results(query, self._dense_candidates(query), budget_tokens)
 
     def _dense_candidates(self, query: str) -> list[SearchResult]:
         cfg = self._config
 
         # -- three candidate lists in rank order
         bm25 = [cid for cid, _ in self._store.fts_search(query, limit=cfg.bm25_top)]
-        vector = [
-            cid
-            for cid, _ in self._store.vector_search(
-                self._embedder.embed_query(query), limit=cfg.vector_top
-            )
-        ]
+        vector: list[str] = []
+        if self._dense_channel_usable():
+            vector = [
+                cid
+                for cid, _ in self._store.vector_search(
+                    self._embedder.embed_query(query), limit=cfg.vector_top
+                )
+            ]
         symbol_ids: list[str] = []
         for token in _fuzzy_terms(query):
             for node in self._store.symbol_search(token, limit=cfg.symbol_top):
@@ -366,6 +418,10 @@ class HybridRetriever(Retriever):
     # ----------------------------------------------------- structural lookups
 
     def get_definition(self, symbol: str) -> list[SearchResult]:
+        with published_view(self._store):
+            return self._get_definition(symbol)
+
+    def _get_definition(self, symbol: str) -> list[SearchResult]:
         results = []
         for rank, node in enumerate(self._store.get_definitions(symbol)):
             chunk = self._chunk_for_symbol(node)
@@ -382,10 +438,12 @@ class HybridRetriever(Retriever):
         return results
 
     def get_callers(self, symbol: str, limit: int = 10) -> list[SearchResult]:
-        return self._incoming(symbol, EdgeKind.CALLS, limit, "calls")
+        with published_view(self._store):
+            return self._incoming(symbol, EdgeKind.CALLS, limit, "calls")
 
     def get_references(self, symbol: str, limit: int = 20) -> list[SearchResult]:
-        return self._incoming(symbol, EdgeKind.REFERENCES, limit, "references")
+        with published_view(self._store):
+            return self._incoming(symbol, EdgeKind.REFERENCES, limit, "references")
 
     def _incoming(
         self, symbol: str, kind: EdgeKind, limit: int, verb: str
@@ -436,15 +494,23 @@ class HybridRetriever(Retriever):
         return results
 
     def expand(self, expand_id: str) -> Optional[SearchResult]:
-        chunk = self._store.get_chunk(expand_id)
-        if chunk is None:
-            return None
-        return self._result(
-            chunk,
-            score=1.0,
-            source=RetrievalSource.EXPANSION,
-            rationale="expanded on request",
-        )
+        """The chunk behind ``expand_id`` — only if it is currently published.
+
+        A handle whose blob has since been deactivated (the file changed or
+        was removed) is STALE: returning its code would serve source that is
+        no longer in the index, so it yields ``None`` exactly like an unknown
+        id (issue #8, O3).
+        """
+        with published_view(self._store):
+            chunk = self._store.get_chunk(expand_id)
+            if chunk is None or not blob_is_active(self._store, chunk.blob_hash):
+                return None
+            return self._result(
+                chunk,
+                score=1.0,
+                source=RetrievalSource.EXPANSION,
+                rationale="expanded on request",
+            )
 
 
 def _fuzzy_terms(query: str) -> list[str]:

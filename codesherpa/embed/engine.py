@@ -11,6 +11,7 @@ Model downloads are cached under ~/.cache/sherpa/models (CLAUDE.md §6).
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -185,11 +186,16 @@ class EmbeddingEngine:
                 raise RuntimeError(
                     f"encoder returned {len(vectors)} vectors for {len(batch)} texts"
                 )
-            for chunk, vector in zip(batch, vectors):
-                normalized = _normalize(vector)
-                self._store.put_embedding(chunk.chunk_id, normalized, self.model_name)
-                out[chunk.chunk_id] = normalized
-                self.computed_count += 1
+            # Inference above ran outside any transaction; the batch's
+            # vectors are then written in ONE short write transaction
+            # (issue #8) — the write lock is never held across the model.
+            transaction = getattr(self._store, "transaction", None)
+            with transaction() if transaction is not None else contextlib.nullcontext():
+                for chunk, vector in zip(batch, vectors):
+                    normalized = _normalize(vector)
+                    self._store.put_embedding(chunk.chunk_id, normalized, self.model_name)
+                    out[chunk.chunk_id] = normalized
+            self.computed_count += len(batch)
         return out
 
     def embed_query(self, query: str) -> list[float]:
